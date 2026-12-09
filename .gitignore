@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+agent_runtime.db
+agent_runtime.db-wal
+agent_runtime.db-shm

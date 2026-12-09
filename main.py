@@ -1,0 +1,226 @@
+import logging
+
+import uuid
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field, ConfigDict
+from llm_service import analyze_with_llm
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+app = FastAPI(
+    title="企业系统问题处理 Agent",
+    version="1.0.1"
+)
+
+
+class Issue(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    system_name: str = Field(min_length=1, max_length=50)
+    content: str = Field(min_length=5, max_length=2000)
+
+
+@app.get("/")
+async def home():
+    return {
+        "message": "企业系统问题处理 API 已启动",
+        "status": "running"
+    }
+
+
+
+def identify_module(content: str) -> str:
+    """根据问题描述识别所属模块。"""
+
+    modules = {
+        "日历模块": ["日历", "跨天直播"],
+        "视频模块": ["视频", "字幕", "切片"],
+        "财务模块": ["发票", "财务", "手续费"],
+        "权限模块": ["权限", "部门菜单", "看不到菜单"]
+    }
+
+    for module_name, keywords in modules.items():
+        if any(keyword in content for keyword in keywords):
+            return module_name
+
+    return "暂未识别"
+
+def classify_issue(content: str) -> dict:
+    """根据问题关键词，初步判断问题类型和处理建议。"""
+
+    rules = [
+        {
+            "keywords": ["登录", "密码", "验证码", "无法登陆"],
+            "issue_type": "登录问题",
+            "suggestion": "检查账号状态、登录凭证和验证码服务。"
+        },
+        {
+            "keywords": ["权限", "无权", "访问被拒绝", "看不到菜单"],
+            "issue_type": "权限问题",
+            "suggestion": "检查用户角色、部门权限和接口访问权限。"
+        },
+        {
+            "keywords": ["视频", "字幕", "切片", "上传失败"],
+            "issue_type": "视频处理问题",
+            "suggestion": "检查视频任务状态、文件上传和处理日志。"
+        },
+        {
+            "keywords": ["数据", "日历", "跨天", "统计", "不显示"],
+            "issue_type": "数据异常",
+            "suggestion": "检查数据查询条件、日期范围和数据同步状态。"
+        }
+    ]
+
+    for rule in rules:
+        if any(keyword in content for keyword in rule["keywords"]):
+            return {
+                "issue_type": rule["issue_type"],
+                "suggestion": rule["suggestion"]
+            }
+
+    return {
+        "issue_type": "待进一步判断",
+        "suggestion": "补充问题发生步骤、预期结果和实际结果。"
+    }
+
+def assess_priority(content: str) -> dict:
+    """根据问题描述判断处理优先级。"""
+
+    high_keywords = [
+        "全部无法登录",
+        "所有员工无法登录",
+        "系统崩溃",
+        "无法开播",
+        "支付失败",
+        "发票全部无法处理"
+    ]
+
+    low_keywords = [
+        "错别字",
+        "文字错误",
+        "样式微调",
+        "颜色调整"
+    ]
+
+    if any(keyword in content for keyword in high_keywords):
+        return {
+            "priority": "高",
+            "reason": "问题可能影响核心业务，需要优先排查。"
+        }
+
+    if any(keyword in content for keyword in low_keywords):
+        return {
+            "priority": "低",
+            "reason": "问题暂时归类为低优先级，可按正常流程处理。"
+        }
+
+    return {
+        "priority": "普通",
+        "reason": "暂未命中高优先级或低优先级规则。"
+    }
+
+def generate_steps(issue_type: str) -> list:
+    """根据问题类型生成初步排查步骤。"""
+
+    steps_by_type = {
+        "登录问题": [
+            "确认账号是否存在且处于正常状态",
+            "检查登录凭证或验证码是否正确",
+            "查看登录接口日志，确认是否存在报错"
+        ],
+        "权限问题": [
+            "确认用户所属部门和角色",
+            "检查菜单权限与接口权限配置",
+            "查看权限校验日志，确认拒绝访问的原因"
+        ],
+        "视频处理问题": [
+            "确认视频文件是否上传成功",
+            "检查视频处理任务状态",
+            "查看字幕或切片任务的后端日志"
+        ],
+        "数据异常": [
+            "确认相关数据是否已成功同步",
+            "检查查询条件和日期范围",
+            "查看后端日志，确认接口返回的数据"
+        ]
+    }
+
+    return steps_by_type.get(
+        issue_type,
+        [
+            "补充问题发生的具体步骤",
+            "记录预期结果与实际结果",
+            "查看相关日志并进一步定位问题"
+        ]
+    )
+
+def analyze_problem(issue: Issue) -> dict:
+    """统一执行问题分析，并返回完整的分析结果。"""
+
+    result = classify_issue(issue.content)
+    module_name = identify_module(issue.content)
+    priority_result = assess_priority(issue.content)
+    steps = generate_steps(result["issue_type"])
+    ticket_id = f"ISSUE-{uuid.uuid4().hex[:8].upper()}"
+    return {
+        "ticket_id": ticket_id,
+        "system_name": issue.system_name,
+        "original_issue": issue.content,
+        "module": module_name,
+        "issue_type": result["issue_type"],
+        "suggestion": result["suggestion"],
+        "priority": priority_result["priority"],
+        "priority_reason": priority_result["reason"],
+        "troubleshooting_steps": steps,
+        "status": "待处理",
+"source": "系统问题分析 Agent"
+    }
+
+from database import init_db, save_ticket
+init_db()
+
+@app.post("/analyze")
+async def analyze_issue(issue: Issue):
+    # 第一步：分析用户提交的问题
+    result = analyze_problem(issue)
+
+    # 第二步：将分析结果保存到数据库
+    save_ticket(result)
+
+    # 第三步：把分析结果返回给用户
+    return result
+
+
+@app.post("/analyze-ai")
+async def analyze_ai(issue: Issue):
+    logger.info(
+        "AI分析请求开始，系统=%s",
+        issue.system_name,
+    )
+
+    try:
+        result = analyze_with_llm(
+            system_name=issue.system_name,
+            content=issue.content,
+        )
+
+        logger.info(
+            "AI分析请求成功，系统=%s",
+            issue.system_name,
+        )
+
+        return {
+            "system_name": issue.system_name,
+            "analysis_source": "DeepSeek",
+            "analysis": result,
+        }
+
+    except Exception:
+        logger.exception(
+            "AI分析失败，系统=%s",
+            issue.system_name,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="AI 分析服务暂时不可用或返回结果异常，请稍后重试",
+        )
