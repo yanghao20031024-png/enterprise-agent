@@ -14,3 +14,6 @@ sessions/
 
 # æµ‹è¯•ç¼“å­˜
 .pytest_cache/
+
+# ±à¼­Æ÷±¾µØÅäÖÃ
+.vscode/
