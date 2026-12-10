@@ -241,6 +241,12 @@ supporting_evidence_ids 和 contradicting_evidence_ids 只能引用证据列表�
 不要输出 JSON 以外的任何内容。"""
 
 
+# 单价示例值，请按 DeepSeek 官方价目表更新。单位：元 / 百万 tokens。
+# 单独列成常量是因为：价格会变，但代码逻辑不该跟着变。
+PRICE_INPUT_PER_MTOK = 2.0
+PRICE_OUTPUT_PER_MTOK = 8.0
+
+
 class DeepSeekGateway:
     """真实 DeepSeek 网关。
 
@@ -261,6 +267,7 @@ class DeepSeekGateway:
         }
         self._client = None
         self.last_raw_response: str | None = None
+        self.calls: list[dict] = []
 
     # ---------------------------------------------------------------- 内部
 
@@ -288,8 +295,11 @@ class DeepSeekGateway:
         return self._client
 
     def _ask_json(self, system_prompt: str, user_prompt: str) -> object:
-        """调用模型，返回解析后的 JSON。原始文本留一份用于排查。"""
+        """调用模型，返回解析后的 JSON。原始文本与用量都留一份。"""
         import json
+        import time
+
+        start = time.perf_counter()
 
         response = self._get_client().chat.completions.create(
             model=self._config.get("model", self.DEFAULT_MODEL),
@@ -299,6 +309,17 @@ class DeepSeekGateway:
             ],
             response_format={"type": "json_object"},
             temperature=0,
+        )
+
+        latency_ms = (time.perf_counter() - start) * 1000
+
+        usage = getattr(response, "usage", None)
+        self.calls.append(
+            {
+                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                "latency_ms": round(latency_ms, 1),
+            }
         )
 
         content = response.choices[0].message.content or ""
@@ -311,6 +332,37 @@ class DeepSeekGateway:
             return json.loads(content)
         except json.JSONDecodeError as exc:
             raise LLMProtocolError(f"模型输出不是合法 JSON：{exc}") from exc
+
+    def usage_summary(self) -> dict:
+        """汇总本次网关生命周期内的调用成本。
+
+        返回：
+        {
+            "calls": 调用次数,
+            "prompt_tokens": 输入 token,
+            "completion_tokens": 输出 token,
+            "total_tokens": 总 token,
+            "latency_ms": 累计耗时（毫秒）,
+            "estimated_cost_cny": 估算费用（元，按上方常量计算）,
+        }
+        """
+        prompt_tokens = sum(item["prompt_tokens"] for item in self.calls)
+        completion_tokens = sum(item["completion_tokens"] for item in self.calls)
+        latency_ms = sum(item["latency_ms"] for item in self.calls)
+
+        cost = (
+            prompt_tokens / 1_000_000 * PRICE_INPUT_PER_MTOK
+            + completion_tokens / 1_000_000 * PRICE_OUTPUT_PER_MTOK
+        )
+
+        return {
+            "calls": len(self.calls),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "latency_ms": round(latency_ms, 1),
+            "estimated_cost_cny": round(cost, 6),
+        }
 
     # ---------------------------------------------------------------- 接口
 
