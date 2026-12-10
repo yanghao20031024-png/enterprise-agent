@@ -399,11 +399,21 @@ def _make_review_node(gateway: LLMGateway):
 
         explanation = _safe_explanation(gateway, state, status)
 
+        # 结论来自模型，但必须过后端校验：
+        # - 模型没给出候选根因 → 不能确认，降级为证据不足
+        # - 模型引用的证据 ID → 由 validate_evidence_review 检查是否真实存在
         candidate = ""
         if status == "supported":
-            candidate = (
-                "跨天汇总任务失败，导致 2026-11-12 直播统计为 0"
-            )
+            candidate = (explanation.get("candidate_root_cause") or "").strip()
+
+            model_supporting = explanation.get("supporting_evidence_ids") or []
+            if model_supporting:
+                supporting_ids = list(model_supporting)
+
+            if not candidate:
+                status = "insufficient"
+                supporting_ids = []
+                contradicting_ids = []
 
         missing = _missing_information(status)
         reason = _review_reason(status)
@@ -480,7 +490,9 @@ def _make_report_node():
             "query_results": copy.deepcopy(state.get("query_results", [])),
             "evidence": copy.deepcopy(state.get("evidence", [])),
             "evidence_status": status,
-            "diagnosis_conclusion": _conclusion(status),
+            "diagnosis_conclusion": _conclusion(
+                status, str(review.get("candidate_root_cause", "") or "")
+            ),
             "diagnosis_evidence_refs": refs,
             "recommendations": _recommendations(status),
             "unconfirmed_items": _unconfirmed_items(status),
@@ -740,12 +752,13 @@ def _review_reason(status: EvidenceStatus) -> str:
     return "已有证据不足以确认故障原因。"
 
 
-def _conclusion(status: EvidenceStatus) -> str:
+def _conclusion(status: EvidenceStatus, candidate: str = "") -> str:
     if status == "supported":
-        return (
-            "基于当前只读证据，候选原因为跨天汇总任务失败，"
-            "导致 2026-11-12 直播统计为 0。"
-        )
+        # 结论不再写死，由模型给出；空字符串说明模型无法命名根因，
+        # 此时 review_node 已把状态降级为 insufficient，正常走不到这里。
+        if candidate:
+            return f"基于当前只读证据，候选原因为{candidate}。"
+        return "证据支持存在异常，但未能确定具体根因。"
     if status == "conflicting":
         return "证据冲突，无法确认故障原因。"
     if status == "tool_failure":

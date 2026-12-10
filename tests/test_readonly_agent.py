@@ -31,6 +31,17 @@ from tools.registry import build_default_registry
 QUESTION = "跨天 日历 直播 数据 同步异常，请排查"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+# 测试用的证据解释。candidate_root_cause 必须有值——
+# 生产逻辑要求"模型说不出根因就不能确认"，所以能走到 supported 的场景，
+# mock 必须给出根因，否则会被正确降级为证据不足。
+_DEFAULT_EXPLANATION = {
+    "reason": "测试用解释：三项证据一致。",
+    "candidate_root_cause": "跨天汇总任务失败导致直播统计数据未生成",
+    "supporting_evidence_ids": [],
+    "contradicting_evidence_ids": [],
+    "missing_information": [],
+}
+
 
 def _call(tool_name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
     return {
@@ -57,7 +68,7 @@ def _run(
     executor: Any = None,
     timeout_seconds: float | None = 5.0,
 ) -> tuple[MockLLMGateway, ReadonlyAgent, ReadonlyReport]:
-    gateway = MockLLMGateway(decisions)
+    gateway = MockLLMGateway(decisions, explanations=[_DEFAULT_EXPLANATION])
     agent = ReadonlyAgent(
         gateway,
         registry=registry,
