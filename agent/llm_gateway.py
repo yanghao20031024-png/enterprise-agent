@@ -207,11 +207,51 @@ class MockLLMGateway:
         return validate_review_explanation(raw)
 
 
-class DeepSeekGateway:
-    """P1-B 真实模型占位类。
+_DECIDE_SYSTEM = """你是企业故障诊断 Agent 的决策器，只能使用只读工具。
 
-    本轮未授权真实 API 调用，因此不导入 openai、不读取 .env、不创建客户端。
+决策规则：
+1. 如果证据还不足以判断原因，且还有剩余调用次数，就调用一个工具。
+2. 如果证据已经够用，或者没有剩余次数，就结束。
+3. 不要重复调用已经调用过、且没有带来新信息的工具。
+
+只输出 JSON，且必须只有以下四个字段，不能多也不能少：
+{
+  "action": "call_tool" 或 "finish",
+  "tool_name": "工具名；action 为 finish 时必须为空字符串",
+  "arguments": {"question": "要查的问题"} 或 空字典 {},
+  "reason": "一句话说明为什么做这个决定"
+}
+
+不要输出 JSON 以外的任何内容。"""
+
+_REVIEW_SYSTEM = """你是故障诊断的证据解释员。
+
+后端已经根据确定性规则得出了 draft_status。你不参与判断结论，只负责说明理由。
+supporting_evidence_ids 和 contradicting_evidence_ids 只能引用证据列表中真实存在的 evidence_id。
+
+只输出 JSON，且必须只有以下五个字段，不能多也不能少：
+{
+  "reason": "一句话理由",
+  "candidate_root_cause": "候选根因；证据不足时为空字符串",
+  "supporting_evidence_ids": ["证据ID"],
+  "contradicting_evidence_ids": ["证据ID"],
+  "missing_information": ["缺失的信息"]
+}
+
+不要输出 JSON 以外的任何内容。"""
+
+
+class DeepSeekGateway:
+    """真实 DeepSeek 网关。
+
+    两条硬约束：
+    1. 模块导入阶段不读 .env、不导入 openai、不建客户端——全部延迟到第一次调用；
+    2. 模型输出的每个结构都要过 validate_* 校验，不合规直接抛 LLMProtocolError，
+       不做"尽力修复"。宁可报错，不可猜测。
     """
+
+    DEFAULT_MODEL = "deepseek-chat"
+    DEFAULT_BASE_URL = "https://api.deepseek.com"
 
     def __init__(self, **config: Any) -> None:
         self._config = {
@@ -219,12 +259,104 @@ class DeepSeekGateway:
             for key, value in config.items()
             if key in {"api_key", "base_url", "model", "timeout", "max_retries"}
         }
+        self._client = None
+        self.last_raw_response: str | None = None
+
+    # ---------------------------------------------------------------- 内部
+
+    def _get_client(self):
+        """第一次调用时才读 .env、建客户端。"""
+        if self._client is None:
+            import os
+
+            from dotenv import load_dotenv
+            from openai import OpenAI
+
+            load_dotenv()
+
+            api_key = self._config.get("api_key") or os.getenv("DEEPSEEK_API_KEY")
+            if not api_key:
+                raise ValueError("没有读取到 DEEPSEEK_API_KEY，请检查 .env")
+
+            self._client = OpenAI(
+                api_key=api_key,
+                base_url=self._config.get("base_url", self.DEFAULT_BASE_URL),
+                timeout=self._config.get("timeout", 30.0),
+                max_retries=self._config.get("max_retries", 1),
+            )
+
+        return self._client
+
+    def _ask_json(self, system_prompt: str, user_prompt: str) -> object:
+        """调用模型，返回解析后的 JSON。原始文本留一份用于排查。"""
+        import json
+
+        response = self._get_client().chat.completions.create(
+            model=self._config.get("model", self.DEFAULT_MODEL),
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0,
+        )
+
+        content = response.choices[0].message.content or ""
+        self.last_raw_response = content
+
+        if not content.strip():
+            raise LLMProtocolError("模型返回空内容")
+
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise LLMProtocolError(f"模型输出不是合法 JSON：{exc}") from exc
+
+    # ---------------------------------------------------------------- 接口
 
     def decide(self, context: Mapping[str, Any]) -> ToolDecision:
-        raise LLMNotAuthorizedError("P1-B 真实模型调用未授权")
+        import json
+
+        tools = context.get("allowed_tools") or []
+        tool_lines = "\n".join(
+            f"- {item.get('name')}：{item.get('description')}，"
+            f"必需参数 {item.get('required_args')}"
+            for item in tools
+        ) or "（无可用工具）"
+
+        user_prompt = f"""用户问题：
+{json.dumps(context.get("user_input", {}), ensure_ascii=False)}
+
+分析目标：{context.get("analysis_goal", "")}
+
+可用工具：
+{tool_lines}
+
+已经调用过的工具与结果：
+{json.dumps(list(zip(context.get("previous_calls") or [], context.get("previous_results") or [])), ensure_ascii=False, default=str)}
+
+剩余可调用次数：{context.get("remaining_calls")}
+
+请给出下一步决策。"""
+
+        raw = self._ask_json(_DECIDE_SYSTEM, user_prompt)
+        return validate_tool_decision(raw)
 
     def explain_review(self, context: Mapping[str, Any]) -> ReviewExplanation:
-        raise LLMNotAuthorizedError("P1-B 真实模型调用未授权")
+        import json
+
+        user_prompt = f"""用户问题：
+{json.dumps(context.get("user_input", {}), ensure_ascii=False)}
+
+后端草稿状态：{context.get("draft_status", "")}
+
+证据列表：
+{json.dumps(context.get("evidence") or [], ensure_ascii=False, default=str)}
+
+请解释这个结论的依据。"""
+
+        raw = self._ask_json(_REVIEW_SYSTEM, user_prompt)
+        return validate_review_explanation(raw)
 
 
 __all__ = [
