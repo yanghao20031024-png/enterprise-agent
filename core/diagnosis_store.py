@@ -1,0 +1,116 @@
+"""诊断记录存储：每次诊断落一份完整链路，可用 task_id 回查。
+
+为什么单独一个库文件：
+工单表（enterprise_agent.db）是业务数据，诊断记录是运行日志，
+混在一起会让"哪些是业务数据"变模糊，也容易因为清理日志误删工单。
+
+为什么 tool_calls / usage 存 JSON 而不是拆表：
+它们是整体读取的（回看一次诊断的全部调用），不按单个调用查询。
+不需要 JOIN 的数据不要拆表——拆了只会增加查询复杂度。
+"""
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+DB_PATH = Path("diagnosis_log.db")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS diagnosis_runs (
+    task_id          TEXT PRIMARY KEY,
+    created_at       TEXT NOT NULL,
+    system_name      TEXT NOT NULL,
+    question         TEXT NOT NULL,
+    evidence_status  TEXT NOT NULL,
+    execution_status TEXT NOT NULL,
+    conclusion       TEXT NOT NULL,
+    evidence_refs    TEXT NOT NULL,
+    tool_calls       TEXT NOT NULL,
+    usage            TEXT NOT NULL
+);
+"""
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def init_db(path: Path = DB_PATH) -> None:
+    """建表（幂等）。"""
+    with _connect(path) as connection:
+        connection.executescript(SCHEMA)
+
+
+def save(
+    *,
+    report: dict,
+    usage: dict,
+    system_name: str,
+    path: Path = DB_PATH,
+) -> str:
+    """保存一次诊断，返回 task_id。"""
+    task_id = str(report.get("task_id") or "")
+
+    if not task_id:
+        raise ValueError("报告缺少 task_id，无法记录")
+
+    with _connect(path) as connection:
+        connection.execute(
+            """
+            INSERT OR REPLACE INTO diagnosis_runs
+                (task_id, created_at, system_name, question,
+                 evidence_status, execution_status, conclusion,
+                 evidence_refs, tool_calls, usage)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                task_id,
+                datetime.now(timezone.utc).isoformat(),
+                system_name,
+                str(report.get("question") or ""),
+                str(report.get("evidence_status") or ""),
+                str(report.get("execution_status") or ""),
+                str(report.get("diagnosis_conclusion") or ""),
+                json.dumps(report.get("diagnosis_evidence_refs") or [], ensure_ascii=False),
+                json.dumps(report.get("tool_calls") or [], ensure_ascii=False, default=str),
+                json.dumps(usage or {}, ensure_ascii=False),
+            ),
+        )
+
+    return task_id
+
+
+def load(task_id: str, path: Path = DB_PATH) -> dict | None:
+    """按 task_id 取出完整记录；没有则返回 None。"""
+    with _connect(path) as connection:
+        row = connection.execute(
+            "SELECT * FROM diagnosis_runs WHERE task_id = ?", (task_id,)
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    record = dict(row)
+    for field in ("evidence_refs", "tool_calls", "usage"):
+        record[field] = json.loads(record[field])
+
+    return record
+
+
+def list_recent(limit: int = 20, path: Path = DB_PATH) -> list[dict]:
+    """最近若干次诊断（不含大字段，便于列表展示）。"""
+    with _connect(path) as connection:
+        rows = connection.execute(
+            """
+            SELECT task_id, created_at, system_name, evidence_status, conclusion
+            FROM diagnosis_runs
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    return [dict(row) for row in rows]

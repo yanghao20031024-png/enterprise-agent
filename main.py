@@ -11,6 +11,7 @@ from agent import chat
 from agent.llm_chat import make_llm_chat_node
 from agent.llm_gateway import DeepSeekGateway
 from agent.readonly_agent import ReadonlyAgent
+from core import diagnosis_store
 from llm_service import analyze_with_llm
 
 logging.basicConfig(level=logging.INFO)
@@ -35,6 +36,8 @@ async def _lifespan(_app: FastAPI):
             "RAG 服务未就绪（query_knowledge 工具会降级为不可用），"
             "启动命令：cd F:\\rag-practice && .venv\\Scripts\\python.exe -m uvicorn service:app --port 8001"
         )
+
+    diagnosis_store.init_db()
 
     yield
 
@@ -304,9 +307,14 @@ def _run_diagnosis(system_name: str, content: str) -> dict:
 
     report = agent.run({"system_name": system_name, "content": content})
 
+    usage = gateway.usage_summary()
+
+    # 落库：一次诊断一行，之后可以用 task_id 回查完整链路
+    diagnosis_store.save(report=report, usage=usage, system_name=system_name)
+
     return {
         "report": report,
-        "usage": gateway.usage_summary(),
+        "usage": usage,
     }
 
 
@@ -330,3 +338,24 @@ async def diagnose_endpoint(request: DiagnoseRequest):
             status_code=502,
             detail="诊断服务暂时不可用或模型返回异常，请稍后重试",
         )
+
+
+@app.get("/diagnose/{task_id}")
+async def get_diagnosis(task_id: str):
+    """按 task_id 回查一次诊断的完整链路。
+
+    包含：问题、证据状态、结论、证据引用、每次工具调用、本次 token 用量。
+    出问题时用它复盘"模型当时看到了什么、做了什么决策"。
+    """
+    record = diagnosis_store.load(task_id)
+
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"没有找到诊断记录：{task_id}")
+
+    return record
+
+
+@app.get("/diagnoses")
+async def list_diagnoses(limit: int = 20):
+    """最近的诊断列表（不含大字段）。"""
+    return {"items": diagnosis_store.list_recent(limit)}

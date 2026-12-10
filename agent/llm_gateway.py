@@ -263,75 +263,37 @@ class DeepSeekGateway:
         self._config = {
             key: value
             for key, value in config.items()
-            if key in {"api_key", "base_url", "model", "timeout", "max_retries"}
+            if key in {"api_key", "base_url", "model", "timeout", "max_retries", "provider"}
         }
-        self._client = None
         self.last_raw_response: str | None = None
-        self.calls: list[dict] = []
+
+        # 统一客户端：厂商由 LLM_PROVIDER 环境变量决定（deepseek / openai）
+        from core.llm_client import build_client
+
+        self._llm = build_client(
+            provider=self._config.get("provider"),
+            model=self._config.get("model"),
+            timeout=self._config.get("timeout", 30.0),
+            max_retries=self._config.get("max_retries", 1),
+        )
+
+    @property
+    def calls(self) -> list[dict]:
+        """每次调用的用量明细（由统一客户端记录）。"""
+        return self._llm.calls
 
     # ---------------------------------------------------------------- 内部
 
-    def _get_client(self):
-        """第一次调用时才读 .env、建客户端。"""
-        if self._client is None:
-            import os
-
-            from dotenv import load_dotenv
-            from openai import OpenAI
-
-            load_dotenv()
-
-            api_key = self._config.get("api_key") or os.getenv("DEEPSEEK_API_KEY")
-            if not api_key:
-                raise ValueError("没有读取到 DEEPSEEK_API_KEY，请检查 .env")
-
-            self._client = OpenAI(
-                api_key=api_key,
-                base_url=self._config.get("base_url", self.DEFAULT_BASE_URL),
-                timeout=self._config.get("timeout", 30.0),
-                max_retries=self._config.get("max_retries", 1),
-            )
-
-        return self._client
-
     def _ask_json(self, system_prompt: str, user_prompt: str) -> object:
-        """调用模型，返回解析后的 JSON。原始文本与用量都留一份。"""
-        import json
-        import time
+        """调用模型并解析 JSON。解析失败抛 LLMProtocolError。
 
-        start = time.perf_counter()
-
-        response = self._get_client().chat.completions.create(
-            model=self._config.get("model", self.DEFAULT_MODEL),
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0,
-        )
-
-        latency_ms = (time.perf_counter() - start) * 1000
-
-        usage = getattr(response, "usage", None)
-        self.calls.append(
-            {
-                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
-                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
-                "latency_ms": round(latency_ms, 1),
-            }
-        )
-
-        content = response.choices[0].message.content or ""
-        self.last_raw_response = content
-
-        if not content.strip():
-            raise LLMProtocolError("模型返回空内容")
-
+        真正的调用与用量记录都在 core.llm_client 里，
+        这里只负责把它的异常翻译成网关层的协议错误。
+        """
         try:
-            return json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise LLMProtocolError(f"模型输出不是合法 JSON：{exc}") from exc
+            return self._llm.chat_json(system_prompt, user_prompt)
+        except ValueError as exc:
+            raise LLMProtocolError(str(exc)) from exc
 
     def usage_summary(self) -> dict:
         """汇总本次网关生命周期内的调用成本。
