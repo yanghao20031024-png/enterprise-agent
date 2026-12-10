@@ -39,7 +39,50 @@ DEFAULT_PROVIDER = "deepseek"
 
 
 class LLMClientError(Exception):
-    """客户端配置或调用失败。"""
+    """客户端配置或调用失败。
+
+    kind 用来区分"哪一类失败"——这一步很关键：
+    余额不足、key 无效、网络不通、模型乱输出，处理方式完全不同，
+    如果都归成一句"模型输出不合法"，排查会被彻底带偏。
+    """
+
+    def __init__(self, message: str, kind: str = "config_error") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+class LLMCallError(LLMClientError):
+    """调用模型时失败（网络、鉴权、余额、限流都会落到这里）。"""
+
+
+def classify_error(exc: Exception) -> str:
+    """把底层异常翻译成可读的错误类别。"""
+    text = str(exc).lower()
+    name = type(exc).__name__.lower()
+    status = getattr(exc, "status_code", None)
+
+    # 余额不足：OpenAI 会返回 429 + insufficient_quota
+    if (
+        "insufficient_quota" in text
+        or "credit_balance" in text
+        or "no credits" in text
+        or "exceeded your current quota" in text
+    ):
+        return "quota_exceeded"
+
+    if status in (401, 403) or "invalid api key" in text or "unauthorized" in text:
+        return "auth_failed"
+
+    if status == 429 or "rate limit" in text:
+        return "rate_limited"
+
+    if "timeout" in name or "timed out" in text:
+        return "timeout"
+
+    if "connection" in name or "connect" in text or "network" in text:
+        return "network_error"
+
+    return "call_failed"
 
 
 class LLMClient:
@@ -84,8 +127,9 @@ class LLMClient:
 
         if not key:
             raise LLMClientError(
-                f"没有读取到 {self._env_key}，请检查 .env。"
-                f"当前厂商：{self.provider}"
+                f"没有读取到 {self._env_key}，请检查 {ENV_PATH}。"
+                f"当前厂商：{self.provider}",
+                kind="missing_key",
             )
 
         return key
@@ -115,15 +159,18 @@ class LLMClient:
 
         start = time.perf_counter()
 
-        response = self._get_client().chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0,
-        )
+        try:
+            response = self._get_client().chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0,
+            )
+        except Exception as exc:
+            raise LLMCallError(str(exc), kind=classify_error(exc)) from exc
 
         latency_ms = (time.perf_counter() - start) * 1000
 
@@ -157,11 +204,15 @@ class LLMClient:
             payload.append({"role": "system", "content": system_prompt})
         payload.extend(messages)
 
-        response = self._get_client().chat.completions.create(
-            model=self.model,
-            messages=payload,
-            temperature=0,
-        )
+        response = None
+        try:
+            response = self._get_client().chat.completions.create(
+                model=self.model,
+                messages=payload,
+                temperature=0,
+            )
+        except Exception as exc:
+            raise LLMCallError(str(exc), kind=classify_error(exc)) from exc
 
         latency_ms = (time.perf_counter() - start) * 1000
 

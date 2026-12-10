@@ -62,6 +62,8 @@ ExecutionStatus = Literal[
     "stopped_tool_timeout",
     "stopped_budget_exhausted",
     "stopped_invalid_llm_output",
+    # 模型调用本身失败（余额/key/网络/限流），要跟"模型输出不合法"分开
+    "stopped_llm_error",
 ]
 
 
@@ -305,10 +307,23 @@ def _make_decide_node(
         try:
             decision = validate_tool_decision(gateway.decide(context))
         except Exception as exc:
+            # 区分两类失败：
+            # - 模型输出不合法（LLMProtocolError，没有 kind）→ invalid_llm_output
+            # - 模型调用失败（有 kind：quota / auth / network …）→ llm_<kind>
+            # 这两类的排查方向完全不同，混成一句话会把人事带偏。
+            kind = getattr(exc, "kind", None)
+            called_ok = isinstance(kind, str) and bool(kind)
+
             return {
                 "step_count": step_count,
-                "decision": _finish_decision("模型输出不合法，安全结束"),
-                "termination_reason": "invalid_llm_output",
+                "decision": _finish_decision(
+                    "模型调用失败，安全结束"
+                    if called_ok
+                    else "模型输出不合法，安全结束"
+                ),
+                "termination_reason": (
+                    f"llm_{kind}" if called_ok else "invalid_llm_output"
+                ),
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
@@ -722,6 +737,8 @@ def _resolve_execution_status(
 ) -> ExecutionStatus:
     if termination_reason == "invalid_llm_output":
         return "stopped_invalid_llm_output"
+    if termination_reason.startswith("llm_"):
+        return "stopped_llm_error"
     if any(record.get("status") == "unknown" for record in tool_calls):
         return "stopped_tool_timeout"
     if status == "tool_failure":
