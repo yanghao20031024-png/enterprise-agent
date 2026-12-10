@@ -1,6 +1,16 @@
+# 密钥与本地配置
 .env
+
+# Python
 __pycache__/
 *.pyc
-agent_runtime.db
-agent_runtime.db-wal
-agent_runtime.db-shm
+.venv/
+
+# 运行时生成物（不进仓库）
+sessions/
+*.db
+*.db-wal
+*.db-shm
+
+# 测试缓存
+.pytest_cache/
