@@ -290,7 +290,7 @@ def _make_decide_node(
             "allowed_tools": [
                 {
                     "name": name,
-                    "description": "只读工具，参数 question",
+                    "description": policy.tool_descriptions().get(name, ""),
                     "required_args": ["question"],
                 }
                 for name in policy.allowed_tools
@@ -494,7 +494,9 @@ def _make_report_node():
                 status, str(review.get("candidate_root_cause", "") or "")
             ),
             "diagnosis_evidence_refs": refs,
-            "recommendations": _recommendations(status),
+            "recommendations": _recommendations(
+                status, list(state.get("evidence") or [])
+            ),
             "unconfirmed_items": _unconfirmed_items(status),
             "evidence_supports_candidate": status == "supported",
             "real_environment_verified": False,
@@ -768,15 +770,29 @@ def _conclusion(status: EvidenceStatus, candidate: str = "") -> str:
     return "证据不足，无法确认故障原因。"
 
 
-def _recommendations(status: EvidenceStatus) -> list[str]:
+def _recommendations(
+    status: EvidenceStatus,
+    evidence: list[ReadonlyEvidence] | None = None,
+) -> list[str]:
     base = [
         "检查 live_daily_summary 跨天汇总任务的调度与失败重试记录。",
         "核对 2026-11-12 直播统计的生成结果与上游事件。",
         "在真实 LCJ 环境中人工复核日志、数据库和同步记录。",
     ]
+
+    # 知识库命中的是"历史处理方案"，不是当前故障的证据，
+    # 所以不参与根因判定，只在建议里单独列出并明确标注来源性质。
+    references: list[str] = []
+    for item in evidence or []:
+        if item.get("tool_name") == "query_knowledge" and item.get("success") is True:
+            references.append(
+                f"历史参考（{item.get('source')}）：{item.get('summary')}"
+            )
+
     if status == "supported":
-        return base
-    return base + ["不要基于当前结果执行任何修复或写操作。"]
+        return base + references
+
+    return base + references + ["不要基于当前结果执行任何修复或写操作。"]
 
 
 def _unconfirmed_items(status: EvidenceStatus) -> list[str]:

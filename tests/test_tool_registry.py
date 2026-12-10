@@ -23,6 +23,7 @@ from core.registry import (
     ToolSpec,
 )
 from tools.registry import (
+    QUERY_KNOWLEDGE_TOOL,
     QUERY_LIVE_DATA_TOOL,
     QUERY_LOGS_TOOL,
     QUERY_SYNC_RECORDS_TOOL,
@@ -336,8 +337,12 @@ def test_unregistered_function_cannot_be_executed():
 # ------------------------------------------------- 与现有 LCJ 工具/节点兼容
 
 
-def test_default_registry_contains_three_readonly_tools():
-    """默认注册表只包含三个 LCJ 只读模拟工具。"""
+def test_default_registry_contains_expected_readonly_tools():
+    """默认注册表只包含白名单里的只读工具，且全部满足只读契约。
+
+    注意这个测试的用意是"有没有多出不该有的工具"，
+    所以白名单里新增工具时，这里必须同步——这是有意设计的回归点。
+    """
 
     registry = build_default_registry()
 
@@ -347,6 +352,7 @@ def test_default_registry_contains_three_readonly_tools():
         QUERY_LOGS_TOOL,
         QUERY_LIVE_DATA_TOOL,
         QUERY_SYNC_RECORDS_TOOL,
+        QUERY_KNOWLEDGE_TOOL,
     }
     assert all(spec.risk_level == "read" for spec in specs.values())
     assert all(spec.required_args == ("question",) for spec in specs.values())

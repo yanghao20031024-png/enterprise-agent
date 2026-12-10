@@ -154,6 +154,8 @@ def make_chat_node() -> Callable[..., dict]:
 
 def build_session_graph(
     checkpointer: Any | None = None,
+    *,
+    chat_node: Any | None = None,
 ) -> CompiledStateGraph:
     """创建并编译通用会话图。
 
@@ -172,16 +174,56 @@ def build_session_graph(
     """
 
     graph = StateGraph(SessionState)
-    graph.add_node("chat", make_chat_node())
+    # chat_node 可注入：默认是模拟回复（离线可测），
+    # 传 agent.llm_chat.make_llm_chat_node() 就变成真实模型
+    graph.add_node("chat", chat_node if chat_node is not None else make_chat_node())
     graph.add_edge(START, "chat")
     graph.add_edge("chat", END)
 
     return graph.compile(checkpointer=checkpointer)
 
 
+def chat(
+    thread_id: str,
+    text: str,
+    *,
+    root=None,
+    node=None,
+) -> list[dict]:
+    """带持久化记忆的一轮对话。
+
+    这是会话记忆的对外入口，任何调用方（CLI / HTTP / Bot）都用它：
+        读记忆 → 调图 → 写记忆
+
+    参数：
+    - thread_id：会话标识，相同 id 共享记忆
+    - text：这一轮用户说的话
+    - root：记忆存放目录，默认 sessions/（测试时传临时目录）
+
+    返回：这一轮结束后的完整消息列表（含历史）
+    """
+    from agent import memory
+
+    memory_root = root if root is not None else memory.DEFAULT_ROOT
+
+    history = memory.load(thread_id, memory_root)
+    incoming = list(history) + [
+        {"role": "user", "content": text, "created_at": _now_iso()}
+    ]
+
+    graph = build_session_graph(chat_node=node)
+    result = graph.invoke({"messages": incoming})
+
+    messages = result.get("messages", [])
+    memory.save(thread_id, messages, memory_root)
+
+    return messages
+
+
 __all__ = [
     "MOCK_REPLY_NOTICE",
     "build_mock_reply",
     "build_session_graph",
+    "chat",
     "make_chat_node",
 ]

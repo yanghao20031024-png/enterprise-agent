@@ -12,12 +12,14 @@ from collections.abc import Callable
 from core.registry import ToolRegistry, ToolSpec
 from tools.database_tool import query_live_data
 from tools.log_tool import query_logs
+from tools.rag_tool import query_knowledge
 from tools.sync_tool import query_sync_records
 
 # 工具名常量：调用方通过名称执行工具，避免散落的字符串字面量
 QUERY_LOGS_TOOL = "query_logs"
 QUERY_LIVE_DATA_TOOL = "query_live_data"
 QUERY_SYNC_RECORDS_TOOL = "query_sync_records"
+QUERY_KNOWLEDGE_TOOL = "query_knowledge"
 
 ToolHandler = Callable[..., dict]
 
@@ -27,6 +29,7 @@ def build_default_registry(
     log_tool: ToolHandler | None = None,
     database_tool: ToolHandler | None = None,
     sync_tool: ToolHandler | None = None,
+    knowledge_tool: ToolHandler | None = None,
 ) -> ToolRegistry:
     """构造带有三个 LCJ 只读工具的注册表。
 
@@ -68,10 +71,24 @@ def build_default_registry(
         )
     )
 
+    registry.register(
+        ToolSpec(
+            name=QUERY_KNOWLEDGE_TOOL,
+            description=(
+                "在历史故障处理手册里检索同类问题的处理方案与验证方式。"
+                "返回的是历史参考，不是当前环境的事实证据。"
+            ),
+            handler=knowledge_tool or query_knowledge,
+            risk_level="read",
+            required_args=("question",),
+        )
+    )
+
     return registry
 
 
 __all__ = [
+    "QUERY_KNOWLEDGE_TOOL",
     "QUERY_LIVE_DATA_TOOL",
     "QUERY_LOGS_TOOL",
     "QUERY_SYNC_RECORDS_TOOL",

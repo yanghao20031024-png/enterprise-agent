@@ -421,10 +421,31 @@ def test_late_result_not_backfilled() -> None:
     assert report["tool_calls"][0]["status"] == "unknown"
 
 
-def test_import_isolation_in_process() -> None:
-    assert "main" not in sys.modules
-    assert "llm_service" not in sys.modules
-    assert "database" not in sys.modules
+def test_import_isolation_in_clean_process() -> None:
+    """在干净子进程里验证导入隔离。
+
+    原来的写法直接断言 sys.modules，但 pytest 共用同一个进程，
+    别的测试早就 import 过 main 了，所以这条会随执行顺序时红时绿。
+    断言进程全局状态的测试，必须自己开一个干净进程。
+    """
+    code = (
+        "import sys\n"
+        "import agent.readonly_agent\n"
+        "banned = [name for name in ('main', 'llm_service', 'database') if name in sys.modules]\n"
+        "assert not banned, f'这些模块被意外导入：{banned}'\n"
+        "print('ok')\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
 
 
 def test_tool_result_not_mutating_mock_data() -> None:

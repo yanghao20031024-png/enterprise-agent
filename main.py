@@ -1,15 +1,48 @@
 import logging
 
 import uuid
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, ConfigDict
+from starlette.concurrency import run_in_threadpool
+
+from agent import chat
+from agent.llm_chat import make_llm_chat_node
+from agent.llm_gateway import DeepSeekGateway
+from agent.readonly_agent import ReadonlyAgent
 from llm_service import analyze_with_llm
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    """服务启动时预热 RAG 索引。
+
+    为什么要预热：建索引要加载 Embedding 和 Reranker 模型，需要十几秒；
+    而工具执行有 5 秒超时。不预热的话，第一个用户必然等不到结果。
+    这是"冷启动 vs 超时"的经典问题——解法是提前付这笔时间，不是放大超时。
+    """
+    try:
+        from tools.rag_tool import warmup
+
+        blocks = warmup()
+        logger.info("RAG 服务在线，知识库共 %d 块", blocks)
+    except Exception:
+        logger.warning(
+            "RAG 服务未就绪（query_knowledge 工具会降级为不可用），"
+            "启动命令：cd F:\\rag-practice && .venv\\Scripts\\python.exe -m uvicorn service:app --port 8001"
+        )
+
+    yield
+
+
 app = FastAPI(
     title="企业系统问题处理 Agent",
-    version="1.0.1"
+    version="1.0.1",
+    lifespan=_lifespan,
 )
 
 
@@ -223,4 +256,77 @@ async def analyze_ai(issue: Issue):
         raise HTTPException(
             status_code=502,
             detail="AI 分析服务暂时不可用或返回结果异常，请稍后重试",
+        )
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    thread_id: str = Field(min_length=1, max_length=50)
+    message: str = Field(min_length=1, max_length=2000)
+
+
+@app.post("/chat")
+async def chat_endpoint(request: ChatRequest):
+    """带持久化记忆的多轮对话。
+
+    同一个 thread_id 延续同一段对话；
+    进程重启后历史仍在（保存在 sessions/ 目录）。
+    """
+    messages = chat(
+        request.thread_id,
+        request.message,
+        node=make_llm_chat_node(),
+    )
+
+    return {
+        "thread_id": request.thread_id,
+        "message_count": len(messages),
+        "reply": messages[-1]["content"] if messages else "",
+    }
+
+
+class DiagnoseRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    system_name: str = Field(min_length=1, max_length=50)
+    content: str = Field(min_length=5, max_length=2000)
+
+
+def _run_diagnosis(system_name: str, content: str) -> dict:
+    """跑一次只读诊断。
+
+    这是同步函数：内部会发 HTTP 请求等模型返回，
+    所以只能在线程池里调用，不能直接在 async 函数里跑。
+    """
+    gateway = DeepSeekGateway()
+    agent = ReadonlyAgent(gateway=gateway)
+
+    report = agent.run({"system_name": system_name, "content": content})
+
+    return {
+        "report": report,
+        "usage": gateway.usage_summary(),
+    }
+
+
+@app.post("/diagnose")
+async def diagnose_endpoint(request: DiagnoseRequest):
+    """只读故障诊断 Agent 的对外接口。
+
+    走完整图：decide → (execute_tool → decide)* → review → report
+    返回内容包含：证据状态、诊断结论、证据引用、未确认项、本次调用成本。
+    """
+    try:
+        return await run_in_threadpool(
+            _run_diagnosis, request.system_name, request.content
+        )
+    except Exception:
+        logger.exception(
+            "诊断失败，系统=%s",
+            request.system_name,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="诊断服务暂时不可用或模型返回异常，请稍后重试",
         )

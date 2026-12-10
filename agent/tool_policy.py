@@ -22,13 +22,16 @@ from typing import Any, Mapping, Protocol, TypedDict
 
 from core.registry import ToolRegistry
 
-# 固定白名单：与 tools/registry.py 的三个工具常量保持一致。
+# 固定白名单：与 tools/registry.py 的工具常量保持一致。
 ALLOWED_TOOLS: tuple[str, ...] = (
     "query_logs",
     "query_live_data",
     "query_sync_records",
+    "query_knowledge",
 )
 
+# 注意：工具种类从 3 增到 4，但预算仍是 3。
+# 这是有意的——模型必须在 4 个工具里做取舍，而不是把能查的都查一遍。
 MAX_TOOL_CALLS = 3
 MAX_QUESTION_LENGTH = 2000
 MIN_QUESTION_LENGTH = 1
@@ -158,6 +161,22 @@ class ToolPolicy:
     @property
     def allowed_tools(self) -> tuple[str, ...]:
         return ALLOWED_TOOLS
+
+    def tool_descriptions(self) -> dict[str, str]:
+        """返回白名单工具的真实描述。
+
+        工具描述是给模型看的说明书：描述写不清，模型就不会正确选用工具。
+        所以从注册表里取真实描述，而不是给个通用占位。
+        """
+        descriptions: dict[str, str] = {}
+
+        for name in ALLOWED_TOOLS:
+            try:
+                descriptions[name] = self._registry.get(name).description
+            except Exception:
+                descriptions[name] = ""
+
+        return descriptions
 
     def _validate_registry(self) -> None:
         """确认注册表里三个白名单工具都是 read 级且只接收 question。"""
