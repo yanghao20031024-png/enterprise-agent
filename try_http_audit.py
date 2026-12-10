@@ -44,9 +44,11 @@ print(f"   系统     = {record['system_name']}")
 print(f"   问题     = {record['question']}")
 print(f"   证据状态 = {record['evidence_status']}")
 print(f"   执行状态 = {record['execution_status']}")
+print(f"   终止原因 = {record.get('termination_reason')}")
+print(f"   失败详情 = {record.get('error')}")
 print(f"   证据引用 = {record['evidence_refs']}")
 
-print("\n   工具调用（这就是"当时做了什么"）：")
+print("\n   工具调用（这就是「当时做了什么」）：")
 for index, call in enumerate(record["tool_calls"], start=1):
     print(f"     {index}. {call.get('tool_name')} → {call.get('status')}")
 

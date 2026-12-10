@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS diagnosis_runs (
     conclusion       TEXT NOT NULL,
     evidence_refs    TEXT NOT NULL,
     tool_calls       TEXT NOT NULL,
-    usage            TEXT NOT NULL
+    usage            TEXT NOT NULL,
+    termination_reason TEXT NOT NULL DEFAULT '',
+    error            TEXT
 );
 """
 
@@ -39,9 +41,31 @@ def _connect(path: Path) -> sqlite3.Connection:
 
 
 def init_db(path: Path = DB_PATH) -> None:
-    """建表（幂等）。"""
+    """建表 + 补齐旧库缺的列（幂等）。
+
+    只写 CREATE TABLE IF NOT EXISTS 是不够的：
+    表已经存在时它什么也不做，新加的列不会出现，插数据就会报错。
+    所以要对老库做一次最小迁移。
+    """
     with _connect(path) as connection:
         connection.executescript(SCHEMA)
+
+        existing = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(diagnosis_runs)")
+        }
+
+        migrations = {
+            "termination_reason": (
+                "ALTER TABLE diagnosis_runs "
+                "ADD COLUMN termination_reason TEXT NOT NULL DEFAULT ''"
+            ),
+            "error": "ALTER TABLE diagnosis_runs ADD COLUMN error TEXT",
+        }
+
+        for column, ddl in migrations.items():
+            if column not in existing:
+                connection.execute(ddl)
 
 
 def save(
@@ -63,8 +87,9 @@ def save(
             INSERT OR REPLACE INTO diagnosis_runs
                 (task_id, created_at, system_name, question,
                  evidence_status, execution_status, conclusion,
-                 evidence_refs, tool_calls, usage)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 evidence_refs, tool_calls, usage,
+                 termination_reason, error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -77,6 +102,8 @@ def save(
                 json.dumps(report.get("diagnosis_evidence_refs") or [], ensure_ascii=False),
                 json.dumps(report.get("tool_calls") or [], ensure_ascii=False, default=str),
                 json.dumps(usage or {}, ensure_ascii=False),
+                str(report.get("termination_reason") or ""),
+                report.get("error"),
             ),
         )
 

@@ -506,6 +506,9 @@ def _make_report_node():
             # deprecated: 兼容旧调用方；仅表示本地证据规则支持。
             "confirmed": status == "supported",
             "execution_status": execution_status,
+            # 失败原因必须进报告：否则出了问题只能看到"失败了"，看不到"为什么"
+            "error": state.get("error"),
+            "termination_reason": state.get("termination_reason", ""),
             "generated_at": _utc_now(),
         }
 

@@ -13,6 +13,14 @@
 
 import os
 import time
+from pathlib import Path
+
+# .env 的路径显式给定，不依赖 load_dotenv() 的调用栈查找。
+# 原因：不传参数的 load_dotenv() 会去猜 .env 在哪（靠调用栈 + 向上遍历），
+# 在 uvicorn 这类多线程/多入口环境里猜错就拿不到 key，
+# 表现为"本地能跑、服务里报 key 缺失"。
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ENV_PATH = PROJECT_ROOT / ".env"
 
 PROVIDERS: dict[str, dict[str, str]] = {
     "deepseek": {
@@ -69,7 +77,8 @@ class LLMClient:
         """第一次真正调用时才读 .env 和 key。"""
         from dotenv import load_dotenv
 
-        load_dotenv()
+        # 显式传路径：找得到就是找得到，找不到就是没配，不要靠猜
+        load_dotenv(ENV_PATH)
 
         key = os.getenv(self._env_key)
 
