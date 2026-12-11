@@ -12,6 +12,7 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
@@ -55,6 +56,10 @@ app = FastAPI(
     version="1.0.1",
     lifespan=_lifespan,
 )
+
+# 极简前端：static/index.html，手机能用，同源调 POST /diagnose。
+# 挂在 /ui，GET /、/health、/docs 都保持不变。
+app.mount("/ui", StaticFiles(directory=Path(__file__).resolve().parent / "static", html=True), name="ui")
 
 
 class Issue(BaseModel):

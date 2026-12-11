@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>企业故障诊断 Agent</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f5f6f8; color: #1f2430; }
+  .wrap { max-width: 720px; margin: 0 auto; padding: 16px 16px 48px; }
+  header { padding: 8px 0 16px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: #6b7280; font-size: 14px; line-height: 1.6; margin: 0; }
+  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+  input, textarea { width: 100%; border: 1px solid #d1d5db; border-radius: 8px; padding: 10px 12px; font-size: 16px; font-family: inherit; }
+  input:focus, textarea:focus { outline: none; border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37,99,235,.15); }
+  textarea { min-height: 96px; resize: vertical; line-height: 1.6; }
+  .hint { color: #6b7280; font-size: 12px; margin-top: 6px; }
+  button { width: 100%; padding: 12px; font-size: 16px; font-weight: 600; color: #fff; background: #2563eb; border: none; border-radius: 10px; cursor: pointer; }
+  button:disabled { background: #93c5fd; cursor: wait; }
+  .status { margin-top: 10px; font-size: 14px; color: #2563eb; min-height: 20px; }
+  .error { display: none; background: #fef2f2; border: 1px solid #fecaca; color: #991b1b; border-radius: 10px; padding: 12px 14px; font-size: 14px; line-height: 1.6; margin-bottom: 12px; white-space: pre-wrap; word-break: break-word; }
+  .result { display: none; }
+  .result h2 { font-size: 18px; margin: 0 0 8px; }
+  .result h3 { font-size: 15px; margin: 18px 0 8px; }
+  .badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; vertical-align: middle; }
+  .badge-ok { background: #dcfce7; color: #166534; }
+  .badge-bad { background: #fee2e2; color: #991b1b; }
+  .badge-warn { background: #fef3c7; color: #92400e; }
+  .badge-mut { background: #e5e7eb; color: #374151; }
+  .warn { background: #fffbeb; border: 1px solid #fde68a; color: #92400e; border-radius: 10px; padding: 12px 14px; font-size: 14px; line-height: 1.6; margin-bottom: 12px; }
+  .conclusion { font-size: 16px; line-height: 1.7; margin: 0; }
+  ul { margin: 0; padding-left: 20px; }
+  li { font-size: 14px; line-height: 1.7; margin-bottom: 6px; }
+  .item { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+  .item.failed { border-color: #fca5a5; background: #fef2f2; }
+  .item .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .item .name { font-weight: 600; font-size: 14px; }
+  .item .src { color: #6b7280; font-size: 12px; margin-top: 2px; }
+  .item .sum { font-size: 14px; line-height: 1.6; margin-top: 6px; }
+  .item .err { font-size: 13px; color: #991b1b; margin-top: 6px; word-break: break-word; }
+  .meta { color: #6b7280; font-size: 13px; line-height: 1.8; }
+  .meta b { color: #374151; }
+  .foot { color: #9ca3af; font-size: 12px; text-align: center; margin-top: 24px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>企业故障诊断 Agent</h1>
+    <p class="sub">输入系统名和问题描述，Agent 会只读查询日志、数据和历史知识库，给出诊断结论和建议，不会做任何修改操作。</p>
+  </header>
+
+  <div class="card">
+    <label for="system_name">系统名称</label>
+    <input id="system_name" type="text" maxlength="50" value="业务系统" placeholder="例如：业务系统">
+    <div style="height:12px"></div>
+    <label for="content">问题描述</label>
+    <textarea id="content" maxlength="2000" placeholder="例如：系统同步失败怎么办，数据同步任务失败了"></textarea>
+    <p class="hint">请写清发生了什么、什么时候发生的、影响了什么，至少 5 个字。</p>
+    <div style="height:12px"></div>
+    <button id="btn" type="button">开始诊断</button>
+    <div class="status" id="status"></div>
+  </div>
+
+  <div class="error" id="error"></div>
+
+  <div class="result" id="result">
+    <div class="card">
+      <h2>诊断结论 <span id="ev_badge"></span></h2>
+      <p class="conclusion" id="conclusion"></p>
+    </div>
+
+    <div class="warn" id="rag_warn" style="display:none"></div>
+
+    <div class="card">
+      <h3>证据</h3>
+      <div id="evidence"></div>
+    </div>
+
+    <div class="card">
+      <h3>工具调用记录</h3>
+      <div id="tools"></div>
+    </div>
+
+    <div class="card">
+      <h3>建议</h3>
+      <ul id="recommendations"></ul>
+      <h3>未确认项</h3>
+      <ul id="unconfirmed"></ul>
+    </div>
+
+    <div class="card">
+      <h3>本次诊断</h3>
+      <div class="meta" id="meta"></div>
+    </div>
+  </div>
+
+  <p class="foot">只读诊断 · 不执行修复、写入或迁移操作<br>知识库暂时不可用时，结论仅基于现场证据，请人工复核。</p>
+</div>
+
+<script>
+(function () {
+  var btn = document.getElementById('btn');
+  var statusEl = document.getElementById('status');
+  var errorEl = document.getElementById('error');
+  var resultEl = document.getElementById('result');
+
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function badge(text, cls) { return '<span class="badge ' + cls + '">' + esc(text) + '</span>'; }
+
+  function showError(msg) {
+    errorEl.style.display = 'block';
+    errorEl.textContent = msg;
+    resultEl.style.display = 'none';
+  }
+
+  btn.addEventListener('click', async function () {
+    var systemName = document.getElementById('system_name').value.trim();
+    var content = document.getElementById('content').value.trim();
+    if (!systemName) { showError('请填写系统名称。'); return; }
+    if (content.length < 5) { showError('问题描述至少要 5 个字，请再写详细一点。'); return; }
+
+    errorEl.style.display = 'none';
+    resultEl.style.display = 'none';
+    btn.disabled = true;
+    btn.textContent = '诊断中…';
+    statusEl.textContent = '正在查询日志、数据和知识库，请稍候（一般 10 秒以内，知识库冷启动时可能更久）…';
+
+    var timer = Date.now();
+    try {
+      var resp = await fetch('/diagnose', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ system_name: systemName, content: content })
+      });
+      var data = await resp.json().catch(function () { return null; });
+      if (!resp.ok) {
+        var detail = data && (data.detail || data.message) ? (data.detail || data.message) : '';
+        if (Array.isArray(detail)) {
+          detail = detail.map(function (d) { return (d.loc || []).join('.') + ': ' + d.msg; }).join('\n');
+        }
+        showError('诊断失败（HTTP ' + resp.status + '）' + (detail ? '：\n' + detail : '，请稍后重试。'));
+        return;
+      }
+      render(data, Math.round((Date.now() - timer) / 1000));
+    } catch (e) {
+      showError('请求失败：' + e.message + '\n可能是网络问题或服务暂时不可用，请稍后重试。');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '开始诊断';
+      statusEl.textContent = '';
+    }
+  });
+
+  function render(data, secs) {
+    var r = data.report || {};
+    var usage = data.usage || {};
+
+    // 结论 + 证据状态
+    document.getElementById('conclusion').textContent = r.diagnosis_conclusion || '未给出结论';
+    var st = r.evidence_status || '未知';
+    var stMap = { supported: ['证据充分', 'badge-ok'], insufficient: ['证据不足', 'badge-warn'] };
+    var stBadge = stMap[st] || [st, 'badge-mut'];
+    document.getElementById('ev_badge').innerHTML = badge(stBadge[0], stBadge[1]);
+
+    // RAG 降级提示：query_knowledge 失败时也要正常展示，只加提示
+    var ragCall = (r.tool_calls || []).find(function (t) { return t.tool_name === 'query_knowledge'; });
+    var warnEl = document.getElementById('rag_warn');
+    if (ragCall && ragCall.success === false) {
+      warnEl.style.display = 'block';
+      warnEl.textContent = '提示：历史知识库这次没查到（' + (ragCall.error || ragCall.summary || '调用失败') + '），本次结论只用了现场日志和数据的证据，没有引用历史故障处理方案，请人工复核。';
+    } else if (!ragCall) {
+      warnEl.style.display = 'block';
+      warnEl.textContent = '提示：本次诊断没有调用历史知识库，结论仅基于现场证据，请人工复核。';
+    } else {
+      warnEl.style.display = 'none';
+    }
+
+    // 证据列表
+    var evHtml = '';
+    (r.evidence || []).forEach(function (e) {
+      evHtml += '<div class="item"><div class="head"><span class="name">' + esc(e.evidence_id || '') + ' · ' + esc(e.kind || '') + '</span></div>'
+        + '<div class="src">来源：' + esc(e.source || '未知') + '</div>'
+        + '<div class="sum">' + esc(e.summary || '') + '</div></div>';
+    });
+    document.getElementById('evidence').innerHTML = evHtml || '<p class="hint">本次没有收集到证据。</p>';
+
+    // 工具调用记录
+    var toolHtml = '';
+    (r.tool_calls || []).forEach(function (t) {
+      var ok = t.success === true;
+      toolHtml += '<div class="item' + (ok ? '' : ' failed') + '"><div class="head"><span class="name">' + esc(t.tool_name || '') + '</span>'
+        + (ok ? badge('成功', 'badge-ok') : badge('失败', 'badge-bad')) + '</div>'
+        + '<div class="sum">' + esc(t.summary || '') + '</div>'
+        + (ok ? '' : '<div class="err">错误：' + esc(t.error || '调用失败') + '</div>') + '</div>';
+    });
+    document.getElementById('tools').innerHTML = toolHtml || '<p class="hint">本次没有工具调用记录。</p>';
+
+    // 建议 / 未确认项
+    function fillList(id, arr, emptyText) {
+      var el = document.getElementById(id);
+      el.innerHTML = (arr && arr.length)
+        ? arr.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('')
+        : '<li>' + esc(emptyText) + '</li>';
+    }
+    fillList('recommendations', r.recommendations, '暂无建议');
+    fillList('unconfirmed', r.unconfirmed_items, '暂无未确认项');
+
+    // task_id + 用量
+    var cost = usage.estimated_cost_cny;
+    document.getElementById('meta').innerHTML =
+      '任务编号：<b>' + esc(r.task_id || '未知') + '</b><br>' +
+      '结束原因：<b>' + esc(r.termination_reason || '未知') + '</b><br>' +
+      '模型调用：<b>' + esc(usage.calls != null ? usage.calls : '未知') + ' 次</b> · ' +
+      'Token：<b>' + esc(usage.total_tokens != null ? usage.total_tokens : '未知') + '</b> · ' +
+      '花费估算：<b>' + (cost != null ? '约 ' + Number(cost).toFixed(4) + ' 元' : '未知') + '</b><br>' +
+      '本次耗时：<b>约 ' + secs + ' 秒</b>';
+
+    resultEl.style.display = 'block';
+    resultEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+})();
+</script>
+</body>
+</html>
