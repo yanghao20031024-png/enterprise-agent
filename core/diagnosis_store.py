@@ -4,9 +4,11 @@
 工单表（enterprise_agent.db）是业务数据，诊断记录是运行日志，
 混在一起会让"哪些是业务数据"变模糊，也容易因为清理日志误删工单。
 
-为什么 tool_calls / usage 存 JSON 而不是拆表：
-它们是整体读取的（回看一次诊断的全部调用），不按单个调用查询。
-不需要 JOIN 的数据不要拆表——拆了只会增加查询复杂度。
+为什么 tool_calls / usage / evidence 存 JSON 而不是拆表：
+它们是整体读取的（回看一次诊断的全部调用、全部证据），不按单个调用或
+单条证据查询。不需要 JOIN 的数据不要拆表——拆了只会增加查询复杂度。
+只存证据的编号（evidence_refs）不够：编号只能证明“采到了”，
+存下证据本身（编号、类型、来源、摘要）才能复盘“采到了什么”。
 """
 
 import json
@@ -26,6 +28,7 @@ CREATE TABLE IF NOT EXISTS diagnosis_runs (
     execution_status TEXT NOT NULL,
     conclusion       TEXT NOT NULL,
     evidence_refs    TEXT NOT NULL,
+    evidence         TEXT NOT NULL DEFAULT '[]',
     tool_calls       TEXT NOT NULL,
     usage            TEXT NOT NULL,
     termination_reason TEXT NOT NULL DEFAULT '',
@@ -61,6 +64,12 @@ def init_db(path: Path = DB_PATH) -> None:
                 "ADD COLUMN termination_reason TEXT NOT NULL DEFAULT ''"
             ),
             "error": "ALTER TABLE diagnosis_runs ADD COLUMN error TEXT",
+            # 证据本身：只存编号（evidence_refs）复盘时看不到采到了什么，
+            # 所以补一列存完整证据列表（JSON）。老库自动补列，已有数据不动。
+            "evidence": (
+                "ALTER TABLE diagnosis_runs "
+                "ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'"
+            ),
         }
 
         for column, ddl in migrations.items():
@@ -87,9 +96,9 @@ def save(
             INSERT OR REPLACE INTO diagnosis_runs
                 (task_id, created_at, system_name, question,
                  evidence_status, execution_status, conclusion,
-                 evidence_refs, tool_calls, usage,
+                 evidence_refs, evidence, tool_calls, usage,
                  termination_reason, error)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -100,6 +109,9 @@ def save(
                 str(report.get("execution_status") or ""),
                 str(report.get("diagnosis_conclusion") or ""),
                 json.dumps(report.get("diagnosis_evidence_refs") or [], ensure_ascii=False),
+                # 存证据本身（编号、类型、来源、摘要……），不只存编号：
+                # 编号只能证明“采到了”，证据内容才能复盘“采到了什么”。
+                json.dumps(report.get("evidence") or [], ensure_ascii=False, default=str),
                 json.dumps(report.get("tool_calls") or [], ensure_ascii=False, default=str),
                 json.dumps(usage or {}, ensure_ascii=False),
                 str(report.get("termination_reason") or ""),
@@ -124,15 +136,25 @@ def load(task_id: str, path: Path = DB_PATH) -> dict | None:
     for field in ("evidence_refs", "tool_calls", "usage"):
         record[field] = json.loads(record[field])
 
+    # 证据列是后加的：老库迁移过来的旧行里它是 '[]'，
+    # 没走过迁移的库里这一列可能是 NULL，都按“没有证据”处理，别报错。
+    raw_evidence = record.get("evidence")
+    record["evidence"] = json.loads(raw_evidence) if raw_evidence else []
+
     return record
 
 
 def list_recent(limit: int = 20, path: Path = DB_PATH) -> list[dict]:
-    """最近若干次诊断（不含大字段，便于列表展示）。"""
+    """最近若干次诊断（不含大字段，便于列表展示）。
+
+    证据原文不进列表，只给一个 evidence_count（这次采了几条证据），
+    想看证据内容用 load(task_id) 查单条。
+    """
     with _connect(path) as connection:
         rows = connection.execute(
             """
-            SELECT task_id, created_at, system_name, evidence_status, conclusion
+            SELECT task_id, created_at, system_name, evidence_status, conclusion,
+                   evidence
             FROM diagnosis_runs
             ORDER BY created_at DESC
             LIMIT ?
@@ -140,4 +162,11 @@ def list_recent(limit: int = 20, path: Path = DB_PATH) -> list[dict]:
             (limit,),
         ).fetchall()
 
-    return [dict(row) for row in rows]
+    items = []
+    for row in rows:
+        item = dict(row)
+        raw_evidence = item.pop("evidence")
+        item["evidence_count"] = len(json.loads(raw_evidence)) if raw_evidence else 0
+        items.append(item)
+
+    return items
