@@ -21,7 +21,7 @@ from agent.session_graph import (
     _read_thread_id,
 )
 
-SYSTEM_PROMPT = "你是一个企业系统故障处理助手。回答简洁，必要时引用之前对话里的信息。"
+SYSTEM_PROMPT = "你是一个通用 AI 助手，能回答各方面的问题：日常问答、写作、解释概念、查资料、出主意都可以。回答简洁准确，必要时引用之前对话里的信息；涉及企业系统故障时，再结合历史经验给出排查建议。"
 
 _client = None
 
