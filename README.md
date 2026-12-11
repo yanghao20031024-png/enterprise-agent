@@ -1,11 +1,11 @@
 # 企业业务故障诊断 Agent（LangGraph）
 
-一个面向企业业务系统故障排查的**只读**诊断 Agent：用 ReAct 循环决定下一步查什么，用后端确定性规则决定最终能得出什么结论。
+一个面向企业业务系统故障排查的**只读**诊断 Agent：用 ReAct 循环决定下一步查什么，用后端确定性规则决定最终能得出什么结论。真实模型已接通（DeepSeek），诊断服务已上线。
 
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.143-009688?logo=fastapi&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-295%20collected-brightgreen)
+![Tests](https://img.shields.io/badge/tests-299%20passed-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 ---
@@ -60,14 +60,54 @@ LLM 的证据审查结果回来之后，还要过一遍 **后端确定性校验*
 
 模型可以给解释，但不能给结论。
 
-### 4. 完全离线可测
+### 4. 真实模型已接通
+
+`DeepSeekGateway` 通过统一客户端 `core/llm_client.py` 真实调用 DeepSeek（`deepseek-chat`），输出 JSON + `response_format={"type": "json_object"}`，再过严格结构校验，不合规直接拒绝，不做"尽力修复"。`MockLLMGateway` 仍保留，用于无网络、无 Key 的测试。
+
+一次线上诊断实测：4 次模型调用、2977 tokens、约 0.008 元。
+
+### 5. 完全离线可测
 
 所有外部依赖（LLM、工具、证据审查器）都通过工厂函数注入。测试注入 Fake 实现后，整套图可以在没有网络、没有 API Key、没有数据库的情况下跑完。
 
 ```text
 $ pytest -q
-294 passed in 37s
+299 passed
 ```
+
+---
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `POST` | `/diagnose` | 完整诊断，返回报告 + token 用量 + 估算成本 |
+| `GET` | `/diagnose/{task_id}` | 查询一次诊断记录 |
+| `GET` | `/diagnoses` | 最近诊断列表 |
+| `POST` | `/chat` | 会话对话（`thread_id` 会话记忆） |
+| `POST` | `/analyze` | 规则分析 |
+| `POST` | `/analyze-ai` | LLM 分析 |
+
+```bash
+curl -X POST http://127.0.0.1:8000/diagnose \
+  -H "Content-Type: application/json" \
+  -d '{"system_name": "业务系统", "content": "系统同步失败怎么办，数据同步任务失败了"}'
+```
+
+返回 `report`（结论、证据、建议、未确认项）与 `usage`（调用次数、token 数、估算费用）。每次诊断都写入 SQLite 审计表，可按 `task_id` 追溯。
+
+---
+
+## 工具（4 个只读）
+
+| 工具 | 说明 |
+|---|---|
+| `query_logs` | 查模拟日志，定位报错 |
+| `query_live_data` | 查模拟业务数据，核对实时状态 |
+| `query_sync_records` | 查模拟同步记录，确认同步任务是否失败 |
+| `query_knowledge` | 调独立 RAG 服务查历史故障手册，返回的是**历史参考**，不是当前环境的事实证据，不能单独作为根因 |
+
+全部显式注册在 `tools/registry.py` 白名单里，不在名单里的工具调不到；全部 `risk_level = read`，只读不写。工具失败会降级返回 `success=False`，不拖垮整次诊断。
 
 ---
 
@@ -132,9 +172,18 @@ pytest -q
 
 ```bash
 uvicorn main:app --reload
+# 需在 .env 配置 DEEPSEEK_API_KEY
+# POST /diagnose    完整诊断
+# POST /chat        会话对话
 # POST /analyze     规则分析
-# POST /analyze-ai  LLM 分析（需在 .env 配置 DEEPSEEK_API_KEY）
+# POST /analyze-ai  LLM 分析
 ```
+
+---
+
+## 部署
+
+已部署到 Railway（分支 `wire/rag-railway`）：`GET /health`、`/ui` 聊天+诊断前端、RAG 地址指向线上服务、工具预算 4 次、工具超时 30 秒。两个服务均未加鉴权，域名不公开分享。
 
 ---
 
@@ -144,9 +193,9 @@ uvicorn main:app --reload
 agent/      LangGraph 图、State 定义、LLM 网关、工具策略
 core/       工具注册表、统一执行器、审批、审计、规划器、任务编排
 runtime/    SQLite 存储、UnitOfWork、租约、迁移脚本
-tools/      三个只读工具：日志查询 / 业务库查询 / 同步记录查询
+tools/      四个只读工具：日志查询 / 业务库查询 / 同步记录查询 / RAG 知识检索
 skills/     技能注册与执行
-tests/      295 项测试
+tests/      299 项测试
 docs/       设计与决策文档
 ```
 
@@ -160,16 +209,29 @@ docs/       设计与决策文档
 
 | 限制 | 说明 |
 |---|---|
-| LLM 网关为 Mock | `DeepSeekGateway` 目前是占位实现，抛 `LLMNotAuthorizedError`。真实模型接入是下一步（见 Roadmap） |
-| 工具数据为模拟 | 三个工具返回本地构造的日志/记录，未连接真实业务库 |
-| 执行记录在进程内 | `InMemoryReadonlyExecutionStore` 进程退出即丢失 |
+| 工具数据为模拟 | 三个调查工具返回本地构造的日志/记录，未连接真实业务库；`query_knowledge` 调的是独立 RAG 服务 |
+| 执行记录在进程内 | `InMemoryReadonlyExecutionStore` 进程退出即丢失（审计表为 SQLite 持久化） |
+| 会话记忆无管控 | `/chat` 的 `sessions/<thread_id>.json` 无过期、条数上限、脱敏与鉴权 |
 | 一条测试依赖执行顺序 | `test_import_isolation_in_process` 全量运行时会被其他测试的 import 影响，需用子进程隔离 |
+
+---
+
+## 进行中（分支，待合入 main）
+
+| 分支 | 内容 |
+|---|---|
+| `wire/rag-railway` | RAG 线上联调、`/ui` 前端、Railway 部署、工具预算 4 次 |
+| `feat/checkpoint` | SqliteSaver 断点续跑，`task_id` 作 `thread_id` |
+| `feat/diagnosis-memory` | 相似历史诊断召回，供报告参考 |
+| `feat/context-slim` | `decide` 只收工具摘要，省 token |
+| `feat/audit-evidence` | 审计表存证据内容，`GET /diagnose/{task_id}` 可返回 |
 
 ---
 
 ## Roadmap
 
-- [ ] 实现 `DeepSeekGateway`：把 Mock 换成真实模型调用，同时保留现有 schema 校验
+- [x] 实现 `DeepSeekGateway`：把 Mock 换成真实模型调用，同时保留现有 schema 校验
+- [ ] 合并上述分支到 `main`
 - [ ] 接入真实只读数据源（日志服务 / 业务库只读账号）
 - [ ] 结构化 trace：把每个节点的输入输出落盘，支持失败复现
 - [ ] 证据链可视化：从结论反查到原始日志行
