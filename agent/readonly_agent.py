@@ -152,7 +152,7 @@ class ReadonlyAgent:
         *,
         registry: ToolRegistry | None = None,
         executor: ExecutorLike | None = None,
-        timeout_seconds: float | None = 5.0,
+        timeout_seconds: float | None = 30.0,
         store: InMemoryReadonlyExecutionStore | None = None,
         max_steps: int = DEFAULT_MAX_STEPS,
     ) -> None:

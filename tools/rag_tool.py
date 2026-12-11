@@ -4,7 +4,7 @@
 两个项目的依赖不相交（torch vs langgraph），装在一起会互相污染。
 服务边界隔离依赖，同时让 RAG 模型常驻内存，不用每次加载。
 
-服务地址由 RAG_SERVICE_URL 环境变量指定，默认 http://127.0.0.1:8001
+服务地址由 RAG_SERVICE_URL 环境变量指定，默认 https://rag-practice-production.up.railway.app
 
 失败处理很重要：RAG 服务挂了不能让整次诊断失败，
 工具返回 success=False，Agent 降级继续用其它工具。
@@ -15,7 +15,7 @@ import os
 import urllib.error
 import urllib.request
 
-RAG_SERVICE_URL = os.getenv("RAG_SERVICE_URL", "http://127.0.0.1:8001")
+RAG_SERVICE_URL = os.getenv("RAG_SERVICE_URL", "https://rag-practice-production.up.railway.app")
 RAG_SOURCE = "知识库（故障处理手册）"
 
 SEARCH_TIMEOUT_SECONDS = 15.0

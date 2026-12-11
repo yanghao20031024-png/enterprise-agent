@@ -1,4 +1,12 @@
 import logging
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# 必须在任何项目 import 之前加载 .env：tools/rag_tool.py 在 import 时
+# 一次性读取 RAG_SERVICE_URL，晚了 .env 里的值就读不到。
+# Railway 上变量由平台直接注入，本地没有 .env 时这行什么也不做。
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 import uuid
 from contextlib import asynccontextmanager
@@ -23,7 +31,7 @@ async def _lifespan(_app: FastAPI):
     """服务启动时预热 RAG 索引。
 
     为什么要预热：建索引要加载 Embedding 和 Reranker 模型，需要十几秒；
-    而工具执行有 5 秒超时。不预热的话，第一个用户必然等不到结果。
+    而工具执行有 30 秒超时。不预热的话，第一个用户必然等不到结果。
     这是"冷启动 vs 超时"的经典问题——解法是提前付这笔时间，不是放大超时。
     """
     try:
@@ -34,7 +42,7 @@ async def _lifespan(_app: FastAPI):
     except Exception:
         logger.warning(
             "RAG 服务未就绪（query_knowledge 工具会降级为不可用），"
-            "启动命令：cd F:\\rag-practice && .venv\\Scripts\\python.exe -m uvicorn service:app --port 8001"
+            "RAG 服务地址（RAG_SERVICE_URL）：https://rag-practice-production.up.railway.app"
         )
 
     diagnosis_store.init_db()
@@ -62,6 +70,12 @@ async def home():
         "message": "企业系统问题处理 API 已启动",
         "status": "running"
     }
+
+
+@app.get("/health")
+async def health():
+    """健康检查：Railway 用它确认服务在线。"""
+    return {"status": "ok"}
 
 
 
