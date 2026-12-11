@@ -1,5 +1,6 @@
 # 运行时依赖
 langgraph>=1.2.4
+langgraph-checkpoint-sqlite>=2.0.0
 langchain-core>=1.8.1
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0

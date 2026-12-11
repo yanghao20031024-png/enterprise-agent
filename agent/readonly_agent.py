@@ -11,6 +11,8 @@
 - 最多 3 次工具调用；
 - 证据状态由 Python 确定性规则决定；
 - 报告只使用确定性结论，LLM 仅提供解释。
+- 默认不带 checkpointer；传 SqliteSaver 后每次诊断的状态落盘，
+  task_id 即 thread_id（见 agent/checkpoint.py）。
 """
 
 from __future__ import annotations
@@ -155,12 +157,15 @@ class ReadonlyAgent:
         timeout_seconds: float | None = 5.0,
         store: InMemoryReadonlyExecutionStore | None = None,
         max_steps: int = DEFAULT_MAX_STEPS,
+        checkpointer: Any | None = None,
     ) -> None:
         self._gateway = gateway
         self._registry = registry or build_default_registry()
         self._timeout_seconds = timeout_seconds
         self._store = store or InMemoryReadonlyExecutionStore()
         self._max_steps = max_steps
+        # 不传就是 None：图照常跑，只是不落盘；传 SqliteSaver 才持久化。
+        self._checkpointer = checkpointer
 
         if executor is None:
             from core.executor import ToolExecutor
@@ -190,6 +195,7 @@ class ReadonlyAgent:
             self._gateway,
             policy,
             max_steps=self._max_steps,
+            checkpointer=self._checkpointer,
         )
 
         initial_state: ReadonlyState = {
@@ -204,7 +210,16 @@ class ReadonlyAgent:
             "error": None,
         }
 
-        final_state = graph.invoke(initial_state)
+        # 只有接了 checkpointer 才需要 thread_id config：config 是快照的 key。
+        # 没接时连 checkpoint 模块都不加载——只读 Agent 默认不碰数据库，
+        # 顶层 import 会把 sqlite3 一起带进来（见 test_does_not_connect_database）。
+        run_config = None
+        if self._checkpointer is not None:
+            from agent.checkpoint import checkpoint_config
+
+            run_config = checkpoint_config(resolved_task_id)
+
+        final_state = graph.invoke(initial_state, config=run_config)
         report = final_state.get("final_report")
         if not isinstance(report, dict):
             raise RuntimeError("只读 Agent 未生成最终报告")
@@ -237,8 +252,13 @@ def build_readonly_graph(
     policy: ToolPolicy,
     *,
     max_steps: int = DEFAULT_MAX_STEPS,
+    checkpointer: Any | None = None,
 ) -> CompiledStateGraph:
-    """创建只读 Agent 图。"""
+    """创建只读 Agent 图。
+
+    checkpointer 不传时图照常跑，只是不落盘；传 SqliteSaver 后，
+    每次 invoke 的状态都会按 config 里的 thread_id 存进数据库。
+    """
 
     graph = StateGraph(ReadonlyState)
     graph.add_node("decide", _make_decide_node(gateway, policy, max_steps))
@@ -259,7 +279,7 @@ def build_readonly_graph(
     graph.add_edge("review", "report")
     graph.add_edge("report", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
 def _make_decide_node(

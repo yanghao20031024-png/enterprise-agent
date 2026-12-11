@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
 from agent import chat
+from agent.checkpoint import build_checkpointer
 from agent.llm_chat import make_llm_chat_node
 from agent.llm_gateway import DeepSeekGateway
 from agent.readonly_agent import ReadonlyAgent
@@ -301,11 +302,20 @@ def _run_diagnosis(system_name: str, content: str) -> dict:
 
     这是同步函数：内部会发 HTTP 请求等模型返回，
     所以只能在线程池里调用，不能直接在 async 函数里跑。
+
+    task_id 在这里生成：它同时是诊断编号和 checkpoint 的 thread_id，
+    这样每次诊断的图状态都按自己的 task_id 落盘，互不干扰。
+    诊断跑完 Saver 就关了，但状态已经写进 checkpoints.sqlite，
+    之后用 load_saved_state(saver, task_id) 还能读回来。
     """
     gateway = DeepSeekGateway()
-    agent = ReadonlyAgent(gateway=gateway)
-
-    report = agent.run({"system_name": system_name, "content": content})
+    task_id = f"RO-{uuid.uuid4().hex[:8].upper()}"
+    with build_checkpointer() as saver:
+        agent = ReadonlyAgent(gateway=gateway, checkpointer=saver)
+        report = agent.run(
+            {"system_name": system_name, "content": content},
+            task_id=task_id,
+        )
 
     usage = gateway.usage_summary()
 
