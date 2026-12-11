@@ -10,6 +10,7 @@
 """
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -141,3 +142,86 @@ def list_recent(limit: int = 20, path: Path = DB_PATH) -> list[dict]:
         ).fetchall()
 
     return [dict(row) for row in rows]
+
+
+def _keywords(text: str) -> set[str]:
+    """把问题切成“字二元组”集合，用来算相似度。
+
+    中文没有空格，没法按空格分词；又不想引入 jieba 这种新依赖，
+    所以用最简单的做法：相邻两个字算一个词。
+    比如“同步失败”切出来是 {同步, 步失, 失败}。
+    标点、空格先去掉，英文字母统一小写。
+    """
+    cleaned = re.sub(r"[^\w]+", "", text.lower())
+    if len(cleaned) < 2:
+        return {cleaned} if cleaned else set()
+    return {cleaned[i : i + 2] for i in range(len(cleaned) - 1)}
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    """Jaccard 相似度：交集 / 并集，0 到 1 之间，越大越像。
+
+    选它不选向量相似度，是因为数字能解释：
+    0.5 就是一半的词组重合了，不像 embedding 分数是个黑盒。
+    """
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def find_similar(
+    *,
+    question: str,
+    limit: int = 2,
+    exclude_task_id: str | None = None,
+    path: Path = DB_PATH,
+) -> list[dict]:
+    """找以前最相似的诊断（情景记忆的“找回来”）。
+
+    做法：先取最近 100 条确认过的诊断，再按 Jaccard 相似度排，
+    取最像的前 limit 条。每条只带四项：
+    task_id、question、diagnosis_conclusion、evidence_status。
+
+    只参考以前“确认过”的结论（evidence_status = supported）：
+    没确认的结论写的是“证据不足”，参考了也没用。
+    找不到就返回空列表，不报错、不影响正常诊断。
+    """
+    target = _keywords(question)
+    if not target:
+        return []
+
+    try:
+        with _connect(path) as connection:
+            rows = connection.execute(
+                """
+                SELECT task_id, question, conclusion, evidence_status, created_at
+                FROM diagnosis_runs
+                WHERE evidence_status = 'supported'
+                ORDER BY created_at DESC
+                LIMIT 100
+                """
+            ).fetchall()
+    except sqlite3.OperationalError:
+        # 库还没建（第一次诊断前）：没有记忆可找，这不是错误
+        return []
+
+    scored = []
+    for row in rows:
+        if exclude_task_id and row["task_id"] == exclude_task_id:
+            continue
+        score = _jaccard(target, _keywords(row["question"]))
+        if score > 0:
+            scored.append((score, row["created_at"], row))
+
+    # 先按相似度排，分数一样时新的在前
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    return [
+        {
+            "task_id": row["task_id"],
+            "question": row["question"],
+            "diagnosis_conclusion": row["conclusion"],
+            "evidence_status": row["evidence_status"],
+        }
+        for _, _, row in scored[:limit]
+    ]

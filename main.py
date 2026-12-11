@@ -307,6 +307,15 @@ def _run_diagnosis(system_name: str, content: str) -> dict:
 
     report = agent.run({"system_name": system_name, "content": content})
 
+    # 情景记忆：去库里找以前相似的诊断，挂进报告里供参考。
+    # 放在落库之前查，本次诊断还没存进去，不会把自己找回来；
+    # 找不到就返回空列表，不影响正常诊断。
+    # 注意：现在只是“找回来给人看”，模型在 decide 时还看不到它；
+    # 想让模型参考，要下一步再把这份记忆喂进图里。
+    report["similar_past_diagnoses"] = diagnosis_store.find_similar(
+        question=content, limit=2
+    )
+
     usage = gateway.usage_summary()
 
     # 落库：一次诊断一行，之后可以用 task_id 回查完整链路
