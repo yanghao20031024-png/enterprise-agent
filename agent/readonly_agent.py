@@ -262,6 +262,44 @@ def build_readonly_graph(
     return graph.compile()
 
 
+def _slim_previous_results(
+    tool_calls: list[ToolCallRecord],
+    query_results: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """把历史工具结果压成“摘要版”再发给模型。
+
+    为什么：decide 每轮都要把之前所有工具结果重发给模型，
+    完整 result 里有整条日志、整表数据，输入 token 随轮数线性涨。
+    模型做下一步决策只需要知道“哪个工具、成功没有、一句话结果”，
+    所以每条只留这三样 + 失败原因；完整结果还留在 State 的
+    query_results / evidence 里，review 和 report 继续用，不动。
+    """
+    records = {
+        record.get("call_index"): record
+        for record in tool_calls
+        if isinstance(record, dict)
+    }
+    slimmed: list[dict[str, Any]] = []
+    for item in query_results:
+        if not isinstance(item, dict):
+            continue
+        result = item.get("result")
+        if not isinstance(result, dict):
+            result = {}
+        record = records.get(item.get("call_index")) or {}
+        summary = result.get("summary") or record.get("summary") or ""
+        slimmed.append(
+            {
+                "call_index": item.get("call_index"),
+                "tool_name": item.get("tool_name"),
+                "success": item.get("success"),
+                "summary": summary,
+                "error": item.get("error") or record.get("error"),
+            }
+        )
+    return slimmed
+
+
 def _make_decide_node(
     gateway: LLMGateway,
     policy: ToolPolicy,
@@ -298,8 +336,12 @@ def _make_decide_node(
                 for name in policy.allowed_tools
             ],
             "previous_calls": copy.deepcopy(state.get("tool_calls", [])),
-            "previous_results": copy.deepcopy(
-                state.get("query_results", [])
+            # 瘦身：只传摘要，不传完整 result 原文——
+            # 完整结果仍在 State 的 query_results / evidence 里，
+            # review 和 report 继续用，不受影响。
+            "previous_results": _slim_previous_results(
+                list(state.get("tool_calls", [])),
+                list(state.get("query_results", [])),
             ),
             "remaining_calls": policy.budget.remaining,
         }

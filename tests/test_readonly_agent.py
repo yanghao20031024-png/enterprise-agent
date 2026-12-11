@@ -457,3 +457,49 @@ def test_tool_result_not_mutating_mock_data() -> None:
     result["records"][0]["message"] = "MUTATED_BY_TEST"
 
     assert query_logs(QUESTION) == baseline
+
+
+def test_decide_context_only_summaries() -> None:
+    """decide 发给模型的上下文只有摘要，没有完整 result 原文。
+
+    造一个返回大结果的工具：result 里塞一段 500 字的原文，
+    summary 只留一句话。跑完图之后检查第二次 decide 收到的上下文：
+    - 拼出来的上下文里找不到那段原文（瘦身生效）；
+    - 但能找到 summary（一句话结果还在，模型够做决策）；
+    - 完整结果还留在报告的 query_results 里（review / report 不受影响）。
+    """
+    big_payload = "BIG_RESULT_PAYLOAD_" + "x" * 500
+    summary_text = "命中 1 条大结果摘要"
+
+    def big_tool(question: str) -> dict[str, Any]:
+        return {
+            "success": True,
+            "source": "big-tool（模拟）",
+            "summary": summary_text,
+            "records": [{"blob": big_payload}],
+            "error": None,
+        }
+
+    registry = build_default_registry(log_tool=big_tool)
+    gateway, _agent, report = _run(
+        [_call("query_logs"), _finish()],
+        registry=registry,
+    )
+
+    # 第二次 decide（工具执行完之后）收到的上下文。
+    assert len(gateway.contexts) == 2
+    second_context = gateway.contexts[1]
+    dumped = json.dumps(second_context, ensure_ascii=False, default=str)
+    assert big_payload not in dumped
+    assert summary_text in dumped
+
+    slim = second_context["previous_results"][0]
+    assert slim["tool_name"] == "query_logs"
+    assert slim["success"] is True
+    assert slim["summary"] == summary_text
+    assert "result" not in slim  # 完整原文连字段都不该出现
+
+    # 完整结果还在报告里：瘦身只动“发给模型看的”，不动 State。
+    assert big_payload in json.dumps(
+        report["query_results"], ensure_ascii=False, default=str
+    )
