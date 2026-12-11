@@ -183,13 +183,13 @@ def test_tool_exception_records_failure() -> None:
     assert report["execution_status"] == "stopped_tool_failure"
 
 
-def test_three_call_budget() -> None:
-    decisions = [_call("query_logs") for _ in range(4)] + [_finish()]
+def test_four_call_budget() -> None:
+    decisions = [_call("query_logs") for _ in range(5)] + [_finish()]
     gateway, _agent, report = _run(decisions)
 
-    assert len(report["tool_calls"]) == 3
+    assert len(report["tool_calls"]) == 4
     assert all(item["success"] is True for item in report["tool_calls"])
-    assert gateway.decision_calls == 3
+    assert gateway.decision_calls == 4
     assert report["evidence_status"] == "budget_exhausted"
     assert report["execution_status"] == "stopped_budget_exhausted"
 
@@ -457,3 +457,4 @@ def test_tool_result_not_mutating_mock_data() -> None:
     result["records"][0]["message"] = "MUTATED_BY_TEST"
 
     assert query_logs(QUESTION) == baseline
+

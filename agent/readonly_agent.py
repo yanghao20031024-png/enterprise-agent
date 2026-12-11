@@ -8,7 +8,7 @@
 - 独立 ReadonlyState，不修改 AgentState；
 - 只有图节点写 State；
 - 工具调用必须先通过 ToolPolicy；
-- 最多 3 次工具调用；
+- 最多 4 次工具调用；
 - 证据状态由 Python 确定性规则决定；
 - 报告只使用确定性结论，LLM 仅提供解释。
 """
@@ -875,3 +875,4 @@ __all__ = [
     "ReadonlyState",
     "build_readonly_graph",
 ]
+

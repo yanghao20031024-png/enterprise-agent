@@ -3,7 +3,7 @@
 职责：
 1. 固定三个只读工具白名单，拒绝动态注册；
 2. 在进入 ToolExecutor 之前校验工具名与参数；
-3. 每个任务最多执行 3 次工具调用；
+3. 每个任务最多执行 4 次工具调用；
 4. 用“等待超时”包装执行，超时只记录 unknown，不声称终止 handler；
 5. 为证据审查提供确定性 facts。
 
@@ -30,9 +30,11 @@ ALLOWED_TOOLS: tuple[str, ...] = (
     "query_knowledge",
 )
 
-# 注意：工具种类从 3 增到 4，但预算仍是 3。
-# 这是有意的——模型必须在 4 个工具里做取舍，而不是把能查的都查一遍。
-MAX_TOOL_CALLS = 3
+# 注意：工具种类是 4 个，预算也是 4：每个工具最多查一次。
+# 预算曾是 3，模型先把 3 个现场工具查完就耗尽预算，轮不到 query_knowledge，
+# 诊断报告里就没有任何知识库引用；提到 4 是为了给知识库留一个位置。
+# 仍不允许无节制调用——不要重复查同一工具（见 decide 提示词第 3 条）。
+MAX_TOOL_CALLS = 4
 MAX_QUESTION_LENGTH = 2000
 MIN_QUESTION_LENGTH = 1
 DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
@@ -48,7 +50,7 @@ class ToolPolicyError(Exception):
 
 
 class ToolBudgetExhausted(ToolPolicyError):
-    """每个任务最多执行 3 次工具调用。"""
+    """每个任务最多执行 4 次工具调用。"""
 
     def __init__(self) -> None:
         super().__init__(
@@ -502,3 +504,4 @@ __all__ = [
     "ToolPolicyError",
     "ValidatedToolCall",
 ]
+
