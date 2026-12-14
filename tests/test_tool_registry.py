@@ -23,9 +23,12 @@ from core.registry import (
     ToolSpec,
 )
 from tools.registry import (
+    QUERY_INVENTORY_TOOL,
     QUERY_KNOWLEDGE_TOOL,
+    QUERY_LOGISTICS_TOOL,
     QUERY_LIVE_DATA_TOOL,
     QUERY_LOGS_TOOL,
+    QUERY_ORDERS_TOOL,
     QUERY_SYNC_RECORDS_TOOL,
     build_default_registry,
 )
@@ -353,6 +356,9 @@ def test_default_registry_contains_expected_readonly_tools():
         QUERY_LIVE_DATA_TOOL,
         QUERY_SYNC_RECORDS_TOOL,
         QUERY_KNOWLEDGE_TOOL,
+        QUERY_ORDERS_TOOL,
+        QUERY_LOGISTICS_TOOL,
+        QUERY_INVENTORY_TOOL,
     }
     assert all(spec.risk_level == "read" for spec in specs.values())
     assert all(spec.required_args == ("question",) for spec in specs.values())

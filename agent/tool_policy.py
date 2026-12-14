@@ -1,7 +1,7 @@
 """P1-A 只读工具策略。
 
 职责：
-1. 固定三个只读工具白名单，拒绝动态注册；
+1. 固定只读工具白名单（现有 7 个），拒绝动态注册；
 2. 在进入 ToolExecutor 之前校验工具名与参数；
 3. 每个任务最多执行 4 次工具调用；
 4. 用“等待超时”包装执行，超时只记录 unknown，不声称终止 handler；
@@ -28,9 +28,13 @@ ALLOWED_TOOLS: tuple[str, ...] = (
     "query_live_data",
     "query_sync_records",
     "query_knowledge",
+    "query_orders",
+    "query_logistics",
+    "query_inventory",
 )
 
-# 注意：工具种类是 4 个，预算也是 4：每个工具最多查一次。
+# 注意：工具种类已扩到 7 个，预算仍是 4：不是每个工具都要查，
+# 模型必须按问题挑最相关的查（如订单没发货：查订单 + 查库存即可）。
 # 预算曾是 3，模型先把 3 个现场工具查完就耗尽预算，轮不到 query_knowledge，
 # 诊断报告里就没有任何知识库引用；提到 4 是为了给知识库留一个位置。
 # 仍不允许无节制调用——不要重复查同一工具（见 decide 提示词第 3 条）。
@@ -181,7 +185,7 @@ class ToolPolicy:
         return descriptions
 
     def _validate_registry(self) -> None:
-        """确认注册表里三个白名单工具都是 read 级且只接收 question。"""
+        """确认注册表里白名单工具都是 read 级且只接收 question。"""
 
         for name in ALLOWED_TOOLS:
             try:
@@ -482,6 +486,64 @@ def _extract_facts(tool_name: str, result: Mapping[str, Any]) -> dict[str, Any]:
             latest = records[0]
             if isinstance(latest, Mapping):
                 facts["latest_sync_status"] = str(latest.get("status", ""))
+
+    elif tool_name == "query_orders":
+        records = result.get("records")
+        if isinstance(records, list):
+            stuck = [
+                item
+                for item in records
+                if isinstance(item, Mapping)
+                and item.get("status") == "待发货"
+                and isinstance(item.get("waiting_days"), int)
+                and item["waiting_days"] >= 2
+            ]
+            facts["stuck_pending_shipment_count"] = len(stuck)
+            facts["stuck_order_ids"] = [
+                str(item.get("order_id", "")) for item in stuck
+            ]
+            facts["refund_timeout_count"] = sum(
+                1
+                for item in records
+                if isinstance(item, Mapping)
+                and item.get("status") == "退款中"
+                and isinstance(item.get("waiting_days"), int)
+                and item["waiting_days"] >= 7
+            )
+
+    elif tool_name == "query_logistics":
+        records = result.get("records")
+        if isinstance(records, list):
+            facts["stalled_waybill_count"] = sum(
+                1
+                for item in records
+                if isinstance(item, Mapping)
+                and item.get("status") == "运输中"
+                and isinstance(item.get("days_without_update"), int)
+                and item["days_without_update"] >= 3
+            )
+            facts["delivery_failed_count"] = sum(
+                1
+                for item in records
+                if isinstance(item, Mapping)
+                and item.get("status") == "派送异常"
+            )
+
+    elif tool_name == "query_inventory":
+        records = result.get("records")
+        if isinstance(records, list):
+            out = [
+                item
+                for item in records
+                if isinstance(item, Mapping)
+                and item.get("stock_quantity") == 0
+                and isinstance(item.get("pending_order_count"), int)
+                and item["pending_order_count"] > 0
+            ]
+            facts["out_of_stock_with_pending_count"] = len(out)
+            facts["out_of_stock_skus"] = [
+                str(item.get("sku", "")) for item in out
+            ]
 
     return facts
 

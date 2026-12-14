@@ -45,8 +45,8 @@ def test_tool_schemas_come_from_registry():
     registry = build_default_registry()
     tools = build_decide_tools(_allowed_tools_from_registry())
 
-    # 4 个只读工具 + submit_conclusion
-    assert len(tools) == 5
+    # 7 个只读工具 + submit_conclusion
+    assert len(tools) == 8
     by_name = {tool["function"]["name"]: tool["function"] for tool in tools}
 
     for spec in registry.list_tools():

@@ -144,7 +144,7 @@ uvicorn main:app --reload
 agent/      LangGraph 图、State 定义、LLM 网关、工具策略
 core/       工具注册表、统一执行器、审批、审计、规划器、任务编排
 runtime/    SQLite 存储、UnitOfWork、租约、迁移脚本
-tools/      三个只读工具：日志查询 / 业务库查询 / 同步记录查询
+tools/      7 个只读工具：日志 / 业务库 / 同步记录 / 知识库检索 / 订单 / 物流 / 库存
 skills/     技能注册与执行
 tests/      295 项测试
 docs/       设计与决策文档
@@ -161,7 +161,7 @@ docs/       设计与决策文档
 | 限制 | 说明 |
 |---|---|
 | LLM 网关为 Mock | `DeepSeekGateway` 目前是占位实现，抛 `LLMNotAuthorizedError`。真实模型接入是下一步（见 Roadmap） |
-| 工具数据为模拟 | 三个工具返回本地构造的日志/记录，未连接真实业务库 |
+| 工具数据为模拟 | 7 个工具（日志/业务库/同步记录/知识库检索/订单/物流/库存）返回本地构造的模拟数据，未连接真实业务库 |
 | 执行记录在进程内 | `InMemoryReadonlyExecutionStore` 进程退出即丢失 |
 | 一条测试依赖执行顺序 | `test_import_isolation_in_process` 全量运行时会被其他测试的 import 影响，需用子进程隔离 |
 
