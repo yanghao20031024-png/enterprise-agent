@@ -324,7 +324,21 @@ def _run_diagnosis(system_name: str, content: str) -> dict:
     gateway = DeepSeekGateway()
     agent = ReadonlyAgent(gateway=gateway)
 
-    report = agent.run({"system_name": system_name, "content": content})
+    # 情景记忆在诊断开始、decide 循环之前检索一次，并注入 State。
+    # 当前诊断尚未落库，天然不会检索到自己；预生成 task_id 后再
+    # 显式 exclude，是为了同一 task_id 重跑/回放时也不自引用。
+    task_id = f"RO-{uuid.uuid4().hex[:8].upper()}"
+    similar_past_diagnoses = diagnosis_store.find_similar(
+        content,
+        limit=2,
+        exclude_task_id=task_id,
+    )
+
+    report = agent.run(
+        {"system_name": system_name, "content": content},
+        task_id=task_id,
+        similar_past_diagnoses=similar_past_diagnoses,
+    )
 
     usage = gateway.usage_summary()
 

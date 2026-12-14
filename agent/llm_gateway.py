@@ -253,6 +253,7 @@ _DECIDE_SYSTEM = """你是企业故障诊断 Agent 的决策器，只能使用�
 3. 不要重复调用已经调用过、且没有带来新信息的工具。
 4. 用户问“怎么办 / 如何处理 / 历史上有没有类似问题”时，优先调用 query_knowledge 查历史故障手册，把历史处理方案作为参考；不要等三个现场工具都查完才想起它。query_knowledge 返回的是历史参考，不是当前环境的事实证据，不能单独作为根因。
 5. 电商问题（订单没发货 / 退款 / 包裹物流 / 库存）优先用电商工具：订单状态查 query_orders、包裹轨迹查 query_logistics、缺货怀疑查 query_inventory；预算有限，只查与问题直接相关的，不要把 7 个工具挨个查一遍。
+6. 上下文中的历史相似诊断仅供参考排查方向，不是当前环境的事实证据，不能作为当前证据引用；submit_conclusion 的 evidence_ids 只能来自本轮“已收集证据”列表中的工具结果，不能引用历史诊断的 task_id 或历史结论。
 
 你必须通过工具调用做决策，每次恰好调用一个工具，不要输出普通文本：
 - 证据不足、还要查：调用一个只读工具，question 写要查的问题，
@@ -550,6 +551,9 @@ class DeepSeekGateway:
 {json.dumps(context.get("user_input", {}), ensure_ascii=False)}
 
 分析目标：{context.get("analysis_goal", "")}
+
+历史相似诊断（仅供参考，不是当前证据；不能把历史 task_id 或历史结论当作 evidence_ids 引用）：
+{json.dumps(context.get("similar_past_diagnoses") or [], ensure_ascii=False, default=str)}
 
 已经调用过的工具与结果：
 {json.dumps(list(zip(context.get("previous_calls") or [], context.get("previous_results") or [])), ensure_ascii=False, default=str)}

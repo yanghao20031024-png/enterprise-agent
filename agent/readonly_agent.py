@@ -19,7 +19,7 @@ import copy
 import uuid
 from datetime import datetime, timezone
 from threading import Lock
-from typing import Any, Literal, Mapping, TypedDict
+from typing import Any, Literal, Mapping, Sequence, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -74,10 +74,24 @@ class ReadonlyEvidence(EvidenceItem):
     facts: dict[str, Any]
 
 
+class SimilarPastDiagnosis(TypedDict):
+    """注入 decide 的一条历史相似诊断。
+
+    它是情景记忆，只供模型参考排查方向，不是本轮证据；
+    review 仍只认本轮工具结果生成的 evidence ID。
+    """
+
+    task_id: str
+    question: str
+    diagnosis_conclusion: str
+    evidence_status: str
+
+
 class ReadonlyState(TypedDict, total=False):
     task_id: str
     user_input: dict[str, Any]
     analysis_goal: str
+    similar_past_diagnoses: list[SimilarPastDiagnosis]
     tool_calls: list[ToolCallRecord]
     query_results: list[dict[str, Any]]
     evidence: list[ReadonlyEvidence]
@@ -104,6 +118,7 @@ class ReadonlyReport(TypedDict):
     task_id: str
     question: str
     analysis_goal: str
+    similar_past_diagnoses: list[SimilarPastDiagnosis]
     tool_calls: list[ToolCallRecord]
     query_results: list[dict[str, Any]]
     evidence: list[ReadonlyEvidence]
@@ -181,9 +196,17 @@ class ReadonlyAgent:
         user_input: Mapping[str, Any] | str,
         *,
         task_id: str | None = None,
+        similar_past_diagnoses: (
+            Sequence[Mapping[str, Any]] | None
+        ) = None,
     ) -> ReadonlyReport:
         normalized_input = _normalize_user_input(user_input)
         resolved_task_id = task_id or f"RO-{uuid.uuid4().hex[:8].upper()}"
+        # 检索发生在图启动前、decide 循环外，只做一次；
+        # 结果进入 State 后，每轮 decide 都能看到同一份历史参考。
+        normalized_similar = _normalize_similar_past_diagnoses(
+            similar_past_diagnoses
+        )
 
         policy = ToolPolicy(
             self._registry,
@@ -200,6 +223,7 @@ class ReadonlyAgent:
             "task_id": resolved_task_id,
             "user_input": normalized_input,
             "analysis_goal": ANALYSIS_GOAL,
+            "similar_past_diagnoses": normalized_similar,
             "tool_calls": [],
             "query_results": [],
             "evidence": [],
@@ -220,6 +244,9 @@ class ReadonlyAgent:
                 "task_id": resolved_task_id,
                 "user_input": copy.deepcopy(normalized_input),
                 "analysis_goal": ANALYSIS_GOAL,
+                "similar_past_diagnoses": copy.deepcopy(
+                    final_state.get("similar_past_diagnoses", [])
+                ),
                 "tool_calls": copy.deepcopy(final_state.get("tool_calls", [])),
                 "query_results": copy.deepcopy(
                     final_state.get("query_results", [])
@@ -302,6 +329,20 @@ def _make_decide_node(
                     "required_args": ["question"],
                 }
                 for name in policy.allowed_tools
+            ],
+            # 历史相似诊断只给问题与结论摘要，并显式标 reference_only。
+            # 不把历史 task_id 放进 decide 上下文，避免模型误把它当作
+            # 本轮 evidence ID；完整记录保留在 State / 报告中供回查。
+            "similar_past_diagnoses": [
+                {
+                    "question": item.get("question", ""),
+                    "diagnosis_conclusion": item.get(
+                        "diagnosis_conclusion", ""
+                    ),
+                    "evidence_status": item.get("evidence_status", ""),
+                    "reference_only": True,
+                }
+                for item in state.get("similar_past_diagnoses", [])
             ],
             "previous_calls": copy.deepcopy(state.get("tool_calls", [])),
             "previous_results": copy.deepcopy(
@@ -543,6 +584,9 @@ def _make_report_node():
             "task_id": state.get("task_id", ""),
             "question": _question_of(state),
             "analysis_goal": state.get("analysis_goal", ANALYSIS_GOAL),
+            "similar_past_diagnoses": copy.deepcopy(
+                state.get("similar_past_diagnoses", [])
+            ),
             "tool_calls": copy.deepcopy(state.get("tool_calls", [])),
             "query_results": copy.deepcopy(state.get("query_results", [])),
             "evidence": copy.deepcopy(state.get("evidence", [])),
@@ -870,6 +914,47 @@ def _unconfirmed_items(status: EvidenceStatus) -> list[str]:
     return items
 
 
+def _normalize_similar_past_diagnoses(
+    similar_past_diagnoses: Sequence[Mapping[str, Any]] | None,
+) -> list[SimilarPastDiagnosis]:
+    """清洗注入的历史诊断：只保留已确认记录，最多两条。
+
+    diagnosis_store.find_similar 已经只返回 supported 记录；
+    这里再守一道边界，避免其他调用方把未确认结论塞进 decide，
+    也避免异常结构或过长列表撑大每轮上下文。
+    """
+    if not similar_past_diagnoses:
+        return []
+
+    normalized: list[SimilarPastDiagnosis] = []
+    for item in similar_past_diagnoses:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("evidence_status") != "supported":
+            continue
+
+        question = item.get("question")
+        conclusion = item.get("diagnosis_conclusion")
+        if not isinstance(question, str) or not question.strip():
+            continue
+        if not isinstance(conclusion, str) or not conclusion.strip():
+            continue
+
+        task_id = item.get("task_id")
+        normalized.append(
+            {
+                "task_id": task_id if isinstance(task_id, str) else "",
+                "question": question.strip(),
+                "diagnosis_conclusion": conclusion.strip(),
+                "evidence_status": "supported",
+            }
+        )
+        if len(normalized) >= 2:
+            break
+
+    return normalized
+
+
 def _normalize_user_input(user_input: Mapping[str, Any] | str) -> dict[str, Any]:
     if isinstance(user_input, str):
         content = user_input.strip()
@@ -915,6 +1000,7 @@ __all__ = [
     "ReadonlyEvidence",
     "ReadonlyReport",
     "ReadonlyState",
+    "SimilarPastDiagnosis",
     "build_readonly_graph",
 ]
 
