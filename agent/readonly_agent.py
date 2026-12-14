@@ -83,6 +83,10 @@ class ReadonlyState(TypedDict, total=False):
     evidence: list[ReadonlyEvidence]
     step_count: int
     decision: ToolDecision
+    # 模型经 submit_conclusion 提交的候选结论与证据引用。
+    # 只是提议：review 的确定性校验通过前不算结论。
+    submitted_conclusion: str
+    submitted_evidence_ids: list[str]
     evidence_status: EvidenceStatus
     execution_status: ExecutionStatus
     final_report: ReadonlyReport
@@ -200,6 +204,8 @@ class ReadonlyAgent:
             "query_results": [],
             "evidence": [],
             "step_count": 0,
+            "submitted_conclusion": "",
+            "submitted_evidence_ids": [],
             "termination_reason": "",
             "error": None,
         }
@@ -301,6 +307,18 @@ def _make_decide_node(
             "previous_results": copy.deepcopy(
                 state.get("query_results", [])
             ),
+            # 只给证据的 ID / 工具 / 成功与否 / 摘要：
+            # 模型提交结论时只能引用这里真实存在的 ID，
+            # 全文结果已在 previous_results 里，不重复塞。
+            "evidence": [
+                {
+                    "evidence_id": item.get("evidence_id"),
+                    "tool_name": item.get("tool_name"),
+                    "success": item.get("success"),
+                    "summary": item.get("summary"),
+                }
+                for item in state.get("evidence", [])
+            ],
             "remaining_calls": policy.budget.remaining,
         }
 
@@ -330,6 +348,12 @@ def _make_decide_node(
         return {
             "step_count": step_count,
             "decision": decision,
+            "submitted_conclusion": decision.get(
+                "candidate_root_cause", ""
+            ),
+            "submitted_evidence_ids": list(
+                decision.get("supporting_evidence_ids", [])
+            ),
             "termination_reason": "",
             "error": None,
         }
@@ -419,11 +443,29 @@ def _make_review_node(gateway: LLMGateway):
         # - 模型引用的证据 ID → 由 validate_evidence_review 检查是否真实存在
         candidate = ""
         if status == "supported":
-            candidate = (explanation.get("candidate_root_cause") or "").strip()
+            submitted = (state.get("submitted_conclusion") or "").strip()
+            if submitted:
+                # 模型经 submit_conclusion 提交的结论是权威提议，
+                # 证据引用只认它提交的那一组，不与解释阶段的引用混用：
+                # 结论 A 配引用 B 通过校验，等于没校验。
+                # 引用为空或不存在时，下面的 validate_evidence_review
+                # 会报错并把状态降级为证据不足，规则与改造前一致。
+                candidate = submitted
+                supporting_ids = list(
+                    state.get("submitted_evidence_ids") or []
+                )
+            else:
+                # 没有提交结论（如预算耗尽被动结束、旧 Mock 决策）：
+                # 沿用改造前路径，候选根因来自证据解释阶段。
+                candidate = (
+                    explanation.get("candidate_root_cause") or ""
+                ).strip()
 
-            model_supporting = explanation.get("supporting_evidence_ids") or []
-            if model_supporting:
-                supporting_ids = list(model_supporting)
+                model_supporting = (
+                    explanation.get("supporting_evidence_ids") or []
+                )
+                if model_supporting:
+                    supporting_ids = list(model_supporting)
 
             if not candidate:
                 status = "insufficient"

@@ -1,9 +1,14 @@
-"""P1-A LLM Gateway。
+"""LLM Gateway：Mock 与真实模型共用的决策接口。
 
-本模块只实现：
-1. 统一 Gateway 协议；
-2. 可脚本化的 MockLLMGateway；
-3. P1-B 真实模型的占位类（本轮明确不调用外部 API）。
+decide 的工具调用层使用模型原生 Function Calling：
+工具清单（4 个只读工具 + submit_conclusion）通过 tools 参数传给模型，
+模型返回结构化 tool_calls，这里再翻译回内部决策协议
+（call_tool / finish）。finish 不是普通文本，而是模型调用特殊工具
+submit_conclusion，参数带诊断结论、引用的证据 ID 与 reason；
+结论能不能成立，仍由 review 节点的后端确定性规则决定。
+
+explain_review 仍用输出 JSON：它不调工具，只是结构化解释，
+没有必要走 Function Calling。
 
 模块导入阶段不读取 .env、不导入 openai、不创建网络客户端。
 """
@@ -11,10 +16,18 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Mapping, Protocol, Sequence, TypedDict
+from typing import Any, Mapping, NotRequired, Protocol, Sequence, TypedDict
 
 _ALLOWED_ACTIONS = {"call_tool", "finish"}
 _DECISION_KEYS = {"action", "tool_name", "arguments", "reason"}
+# finish 决策可额外携带模型提交的结论与证据引用（来自 submit_conclusion）。
+# 旧的 Mock 决策不带这两项，仍然合法；带了就必须类型正确，
+# 且只允许出现在 finish 决策上。
+_CONCLUSION_KEYS = {"candidate_root_cause", "supporting_evidence_ids"}
+
+# finish 对应的特殊工具名。它不是注册表里的只读工具，不进 ToolPolicy，
+# 不消耗工具预算；模型调用它等于原来的 finish 决策。
+SUBMIT_CONCLUSION_TOOL = "submit_conclusion"
 _REVIEW_KEYS = {
     "reason",
     "candidate_root_cause",
@@ -37,6 +50,10 @@ class ToolDecision(TypedDict):
     tool_name: str
     arguments: dict[str, Any]
     reason: str
+    # 仅 finish 决策可能携带：模型经 submit_conclusion 提交的候选结论
+    # 与引用的证据 ID。只是"模型提议"，review 校验通过前不算结论。
+    candidate_root_cause: NotRequired[str]
+    supporting_evidence_ids: NotRequired[list[str]]
 
 
 class ReviewExplanation(TypedDict):
@@ -62,9 +79,10 @@ def validate_tool_decision(raw: object) -> ToolDecision:
         raise LLMProtocolError("模型决策必须是字典")
 
     keys = set(raw.keys())
-    if keys != _DECISION_KEYS:
+    if keys != _DECISION_KEYS and keys != _DECISION_KEYS | _CONCLUSION_KEYS:
         raise LLMProtocolError(
-            f"模型决策字段必须精确为 {sorted(_DECISION_KEYS)}，"
+            f"模型决策字段必须精确为 {sorted(_DECISION_KEYS)}"
+            f"（finish 可另加 {sorted(_CONCLUSION_KEYS)}），"
             f"实际为 {sorted(keys)}"
         )
 
@@ -91,13 +109,33 @@ def validate_tool_decision(raw: object) -> ToolDecision:
     else:
         if not tool_name.strip():
             raise LLMProtocolError("call_tool 决策的 tool_name 不能为空")
+        if keys & _CONCLUSION_KEYS:
+            raise LLMProtocolError(
+                "call_tool 决策不得携带结论字段，结论只能随 finish 提交"
+            )
 
-    return {
+    decision: ToolDecision = {
         "action": action,
         "tool_name": tool_name,
         "arguments": copy.deepcopy(arguments),
         "reason": reason,
     }
+
+    if keys & _CONCLUSION_KEYS:
+        candidate = raw.get("candidate_root_cause")
+        supporting = raw.get("supporting_evidence_ids")
+        if not isinstance(candidate, str):
+            raise LLMProtocolError("candidate_root_cause 必须是字符串")
+        if not isinstance(supporting, list) or not all(
+            isinstance(item, str) for item in supporting
+        ):
+            raise LLMProtocolError(
+                "supporting_evidence_ids 必须是字符串数组"
+            )
+        decision["candidate_root_cause"] = candidate
+        decision["supporting_evidence_ids"] = list(supporting)
+
+    return decision
 
 
 def validate_review_explanation(raw: object) -> ReviewExplanation:
@@ -215,15 +253,15 @@ _DECIDE_SYSTEM = """你是企业故障诊断 Agent 的决策器，只能使用�
 3. 不要重复调用已经调用过、且没有带来新信息的工具。
 4. 用户问“怎么办 / 如何处理 / 历史上有没有类似问题”时，优先调用 query_knowledge 查历史故障手册，把历史处理方案作为参考；不要等三个现场工具都查完才想起它。query_knowledge 返回的是历史参考，不是当前环境的事实证据，不能单独作为根因。
 
-只输出 JSON，且必须只有以下四个字段，不能多也不能少：
-{
-  "action": "call_tool" 或 "finish",
-  "tool_name": "工具名；action 为 finish 时必须为空字符串",
-  "arguments": {"question": "要查的问题"} 或 空字典 {},
-  "reason": "一句话说明为什么做这个决定"
-}
-
-不要输出 JSON 以外的任何内容。"""
+你必须通过工具调用做决策，每次恰好调用一个工具，不要输出普通文本：
+- 证据不足、还要查：调用一个只读工具，question 写要查的问题，
+  reason 一句话说明为什么查它。
+- 证据够用、可以下结论：调用 submit_conclusion，
+  conclusion 写候选根因，evidence_ids 只能引用"已收集证据"列表里
+  真实存在的证据 ID，reason 一句话说明依据。
+- 证据不足、也查不出更多：同样调用 submit_conclusion，
+  conclusion 留空字符串、evidence_ids 留空数组，
+  不要硬编一个结论。"""
 
 _REVIEW_SYSTEM = """你是故障诊断的证据解释员。
 
@@ -240,6 +278,177 @@ supporting_evidence_ids 和 contradicting_evidence_ids 只能引用证据列表�
 }
 
 不要输出 JSON 以外的任何内容。"""
+
+
+
+def build_decide_tools(allowed_tools: Sequence[Mapping[str, Any]]) -> list[dict]:
+    """把只读工具注册信息生成 Function Calling 工具清单。
+
+    描述与必需参数来自调用方传入的注册信息（注册表 → ToolPolicy →
+    decide 上下文），这里不另写一份描述，避免两处不一致。
+
+    每个工具额外带一个 reason 参数：旧决策协议要求每步说明理由，
+    Function Calling 的工具调用本身没有这个字段，所以把它做成
+    参数，解析时再从 arguments 里摘出来放回决策的 reason，
+    不会传给工具 handler（ToolPolicy 只接受 question）。
+
+    清单最后追加 submit_conclusion：finish 的结构化形态。
+    """
+    tools: list[dict] = []
+
+    for item in allowed_tools:
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        required_args = [
+            arg
+            for arg in (item.get("required_args") or ["question"])
+            if isinstance(arg, str) and arg
+        ] or ["question"]
+
+        properties: dict[str, Any] = {
+            arg: {
+                "type": "string",
+                "description": f"要查询的问题（参数 {arg}）",
+            }
+            for arg in required_args
+        }
+        properties["reason"] = {
+            "type": "string",
+            "description": "一句话说明为什么现在调用这个工具",
+        }
+
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(item.get("description") or ""),
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": [*required_args, "reason"],
+                        "additionalProperties": False,
+                    },
+                },
+            }
+        )
+
+    tools.append(
+        {
+            "type": "function",
+            "function": {
+                "name": SUBMIT_CONCLUSION_TOOL,
+                "description": (
+                    "提交诊断结论并结束调查。证据够用时给出候选根因与"
+                    "引用的证据 ID；证据不足时 conclusion 留空、"
+                    "evidence_ids 留空，不要硬编结论。提交的结论仍需"
+                    "通过后端规则校验才会成立。"
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "conclusion": {
+                            "type": "string",
+                            "description": (
+                                "候选根因；证据不足时为空字符串"
+                            ),
+                        },
+                        "evidence_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "支撑结论的证据 ID，只能引用已收集证据"
+                                "列表中真实存在的 ID；无则空数组"
+                            ),
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "一句话说明提交结论的依据",
+                        },
+                    },
+                    "required": ["conclusion", "evidence_ids", "reason"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    )
+
+    return tools
+
+
+def decision_from_tool_calls(tool_calls: object) -> ToolDecision:
+    """把模型返回的 tool_calls 翻译回内部决策协议。
+
+    - 普通工具 → call_tool 决策（reason 从参数里摘出）；
+    - submit_conclusion → finish 决策，结论与证据 ID 随决策携带，
+      进入 State 后由 review 节点校验；
+    - 没有 tool_calls、一次调用多个工具、参数形态不合法
+      → LLMProtocolError，上层沿用 invalid_llm_output 安全终止。
+
+    一次只接受一个工具调用：决策循环是"查一步、想一步"，
+    工具预算与步数上限都按单步计数；并行调用会绕过这个节奏，
+    所以明确拒绝，而不是悄悄只执行第一个。
+    """
+    if not isinstance(tool_calls, list) or not tool_calls:
+        raise LLMProtocolError("模型没有返回 tool_calls")
+    if len(tool_calls) > 1:
+        raise LLMProtocolError(
+            f"模型一次返回了 {len(tool_calls)} 个工具调用，"
+            "决策协议每次只接受一个"
+        )
+
+    call = tool_calls[0]
+    if not isinstance(call, Mapping):
+        raise LLMProtocolError("tool_calls 元素必须是字典")
+
+    name = call.get("name")
+    arguments = call.get("arguments")
+    if not isinstance(name, str) or not name.strip():
+        raise LLMProtocolError("tool_call 缺少工具名")
+    if not isinstance(arguments, dict):
+        raise LLMProtocolError("tool_call 参数必须是字典")
+
+    arguments = copy.deepcopy(arguments)
+    reason = arguments.pop("reason", None)
+    if not isinstance(reason, str):
+        raise LLMProtocolError("tool_call 必须带字符串参数 reason")
+
+    if name == SUBMIT_CONCLUSION_TOOL:
+        if set(arguments.keys()) != {"conclusion", "evidence_ids"}:
+            raise LLMProtocolError(
+                "submit_conclusion 参数必须精确为 conclusion、"
+                "evidence_ids、reason"
+            )
+        conclusion = arguments.get("conclusion")
+        evidence_ids = arguments.get("evidence_ids")
+        if not isinstance(conclusion, str):
+            raise LLMProtocolError("conclusion 必须是字符串")
+        if not isinstance(evidence_ids, list) or not all(
+            isinstance(item, str) for item in evidence_ids
+        ):
+            raise LLMProtocolError("evidence_ids 必须是字符串数组")
+        return validate_tool_decision(
+            {
+                "action": "finish",
+                "tool_name": "",
+                "arguments": {},
+                "reason": reason,
+                "candidate_root_cause": conclusion,
+                "supporting_evidence_ids": list(evidence_ids),
+            }
+        )
+
+    # 普通工具：工具名与参数的最终校验仍归 ToolPolicy（白名单、
+    # question 类型与长度），这里只保证决策结构成立。
+    return validate_tool_decision(
+        {
+            "action": "call_tool",
+            "tool_name": name,
+            "arguments": arguments,
+            "reason": reason,
+        }
+    )
 
 
 # 单价示例值，请按 DeepSeek 官方价目表更新。单位：元 / 百万 tokens。
@@ -332,30 +541,33 @@ class DeepSeekGateway:
     def decide(self, context: Mapping[str, Any]) -> ToolDecision:
         import json
 
-        tools = context.get("allowed_tools") or []
-        tool_lines = "\n".join(
-            f"- {item.get('name')}：{item.get('description')}，"
-            f"必需参数 {item.get('required_args')}"
-            for item in tools
-        ) or "（无可用工具）"
+        # 工具清单走 tools 参数，不再把工具说明拼进提示词文本：
+        # 描述只有注册表一份来源，模型按结构化定义选工具。
+        tools = build_decide_tools(context.get("allowed_tools") or [])
 
         user_prompt = f"""用户问题：
 {json.dumps(context.get("user_input", {}), ensure_ascii=False)}
 
 分析目标：{context.get("analysis_goal", "")}
 
-可用工具：
-{tool_lines}
-
 已经调用过的工具与结果：
 {json.dumps(list(zip(context.get("previous_calls") or [], context.get("previous_results") or [])), ensure_ascii=False, default=str)}
 
+已收集证据（submit_conclusion 只能引用这里的证据 ID）：
+{json.dumps(context.get("evidence") or [], ensure_ascii=False, default=str)}
+
 剩余可调用次数：{context.get("remaining_calls")}
 
-请给出下一步决策。"""
+请调用恰好一个工具给出下一步决策。"""
 
-        raw = self._ask_json(_DECIDE_SYSTEM, user_prompt)
-        return validate_tool_decision(raw)
+        try:
+            result = self._llm.chat_tools(
+                _DECIDE_SYSTEM, user_prompt, tools=tools
+            )
+        except ValueError as exc:
+            raise LLMProtocolError(str(exc)) from exc
+
+        return decision_from_tool_calls(result.get("tool_calls"))
 
     def explain_review(self, context: Mapping[str, Any]) -> ReviewExplanation:
         import json
@@ -375,6 +587,7 @@ class DeepSeekGateway:
 
 
 __all__ = [
+    "SUBMIT_CONCLUSION_TOOL",
     "DeepSeekGateway",
     "LLMGateway",
     "LLMNotAuthorizedError",
@@ -382,6 +595,8 @@ __all__ = [
     "MockLLMGateway",
     "ReviewExplanation",
     "ToolDecision",
+    "build_decide_tools",
+    "decision_from_tool_calls",
     "validate_review_explanation",
     "validate_tool_decision",
 ]

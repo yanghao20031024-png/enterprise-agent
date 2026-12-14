@@ -86,7 +86,11 @@ def classify_error(exc: Exception) -> str:
 
 
 class LLMClient:
-    """一个厂商的最小封装：只做"给我一段 JSON"这一件事。"""
+    """一个厂商的最小封装：JSON、纯文本、Function Calling 三种调用方式。
+
+    三种方式共用同一套厂商选择、超时、重试与用量记录，
+    区别只在"要求模型以什么形态返回"。
+    """
 
     def __init__(
         self,
@@ -147,6 +151,18 @@ class LLMClient:
 
         return self._client
 
+    def _record_usage(self, response, latency_ms: float) -> None:
+        usage = getattr(response, "usage", None)
+        self.calls.append(
+            {
+                "provider": self.provider,
+                "model": self.model,
+                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                "latency_ms": round(latency_ms, 1),
+            }
+        )
+
     # ---------------------------------------------------------------- 接口
 
     def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
@@ -174,16 +190,7 @@ class LLMClient:
 
         latency_ms = (time.perf_counter() - start) * 1000
 
-        usage = getattr(response, "usage", None)
-        self.calls.append(
-            {
-                "provider": self.provider,
-                "model": self.model,
-                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
-                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
-                "latency_ms": round(latency_ms, 1),
-            }
-        )
+        self._record_usage(response, latency_ms)
 
         content = response.choices[0].message.content or ""
 
@@ -194,6 +201,98 @@ class LLMClient:
             return json.loads(content)
         except json.JSONDecodeError as exc:
             raise ValueError(f"模型输出不是合法 JSON：{exc}") from exc
+
+    def chat_tools(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: list[dict],
+        tool_choice: str = "auto",
+    ) -> dict:
+        """Function Calling 调用：把工具清单传给模型，返回结构化 tool_calls。
+
+        tools 是 OpenAI 格式的工具定义清单：
+            [{"type": "function",
+              "function": {"name": ..., "description": ...,
+                           "parameters": {JSON Schema}}}]
+        DeepSeek 兼容 OpenAI 格式，同一份清单两个厂商都能用。
+
+        返回 {"content": 模型附带的文本或 None,
+              "tool_calls": [{"id": ..., "name": ..., "arguments": {...}}]}
+
+        arguments 在 SDK 里是 JSON 字符串，这里解析成 dict 再返回，
+        调用方不用再碰字符串。解析失败或参数不是 JSON 对象时抛
+        ValueError——和 chat_json 一样，客户端不做"尽力修复"，
+        由调用方决定降级方式。
+
+        注意这里不设 response_format=json_object：工具调用模式下
+        模型返回的是 tool_calls 而不是 JSON 文本，两者不要混用。
+        """
+        import json
+
+        start = time.perf_counter()
+
+        try:
+            response = self._get_client().chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                tools=tools,
+                tool_choice=tool_choice,
+                temperature=0,
+            )
+        except Exception as exc:
+            raise LLMCallError(str(exc), kind=classify_error(exc)) from exc
+
+        latency_ms = (time.perf_counter() - start) * 1000
+        self._record_usage(response, latency_ms)
+
+        message = response.choices[0].message
+        tool_calls: list[dict] = []
+
+        for call in getattr(message, "tool_calls", None) or []:
+            function = (
+                call.get("function") if isinstance(call, dict)
+                else getattr(call, "function", None)
+            )
+            if isinstance(function, dict):
+                name = function.get("name")
+                raw_arguments = function.get("arguments")
+            else:
+                name = getattr(function, "name", None)
+                raw_arguments = getattr(function, "arguments", None)
+            call_id = (
+                call.get("id") if isinstance(call, dict)
+                else getattr(call, "id", None)
+            )
+
+            if isinstance(raw_arguments, dict):
+                arguments = raw_arguments
+            elif isinstance(raw_arguments, str) and raw_arguments.strip():
+                try:
+                    arguments = json.loads(raw_arguments)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"工具 {name} 的参数不是合法 JSON：{exc}"
+                    ) from exc
+            elif raw_arguments in (None, ""):
+                arguments = {}
+            else:
+                raise ValueError(f"工具 {name} 的参数形态不合法")
+
+            if not isinstance(arguments, dict):
+                raise ValueError(f"工具 {name} 的参数必须是 JSON 对象")
+
+            tool_calls.append(
+                {"id": call_id, "name": name, "arguments": arguments}
+            )
+
+        return {
+            "content": getattr(message, "content", None),
+            "tool_calls": tool_calls,
+        }
 
     def chat_text(self, messages: list[dict], system_prompt: str | None = None) -> str:
         """普通文本对话（多轮历史用这个，不要 JSON 模式）。"""
@@ -216,16 +315,7 @@ class LLMClient:
 
         latency_ms = (time.perf_counter() - start) * 1000
 
-        usage = getattr(response, "usage", None)
-        self.calls.append(
-            {
-                "provider": self.provider,
-                "model": self.model,
-                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
-                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
-                "latency_ms": round(latency_ms, 1),
-            }
-        )
+        self._record_usage(response, latency_ms)
 
         return (response.choices[0].message.content or "").strip()
 
