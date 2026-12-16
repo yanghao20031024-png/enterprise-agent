@@ -1,0 +1,82 @@
+[
+  {
+    "id": "order-stuck-no-stock",
+    "input": "订单 ORD-20261210-001 付了 4 天还没发货，是什么原因？",
+    "expected_tools": ["query_orders", "query_inventory"],
+    "expected_keywords": ["库存"],
+    "expected_status": "supported",
+    "note": "mock 事实：订单待发货 4 天，其 SKU-TEE-BLK-M 在华东仓库存为 0。应先查订单再查库存，结论指向库存不足。"
+  },
+  {
+    "id": "refund-timeout",
+    "input": "订单 ORD-20261205-002 退款 9 天了还没到账，怎么回事？",
+    "expected_tools": ["query_orders"],
+    "expected_keywords": ["退款"],
+    "expected_status": "supported",
+    "note": "mock 事实：该订单退款中已 9 天，超过常见 7 天退款时限。"
+  },
+  {
+    "id": "logistics-stalled",
+    "input": "运单 YT5006007008 的包裹在杭州转运中心停了 4 天没更新，查一下什么情况",
+    "expected_tools": ["query_logistics"],
+    "expected_keywords": ["物流"],
+    "expected_status": "supported",
+    "note": "mock 事实：圆通运单 YT5006007008 在杭州转运中心 4 天无更新，对应订单 ORD-20261208-003。"
+  },
+  {
+    "id": "delivery-exception",
+    "input": "运单 SF1002003004 派送出问题了，是什么原因？",
+    "expected_tools": ["query_logistics"],
+    "expected_keywords": ["派送异常"],
+    "expected_status": "supported",
+    "note": "mock 事实：顺丰运单 SF1002003004 状态为派送异常（收件人电话无法接通）。"
+  },
+  {
+    "id": "low-stock-warning",
+    "input": "白色运动鞋 42 码 SKU-SHOE-WHT-42 库存还剩多少？够不够卖？",
+    "expected_tools": ["query_inventory"],
+    "expected_keywords": ["库存"],
+    "expected_status": "supported",
+    "note": "mock 事实：SKU-SHOE-WHT-42 华南仓库存仅剩 3 件，低于低库存预警线 5。"
+  },
+  {
+    "id": "sync-failed",
+    "input": "系统数据同步失败了，直播统计数据没生成，查一下原因",
+    "expected_tools": ["query_sync_records", "query_logs", "query_live_data"],
+    "expected_keywords": ["同步"],
+    "expected_status": "supported",
+    "note": "mock 事实：最近一次同步 failed（跨天汇总任务未生成直播统计数据），日志有错误、直播数据有零时长记录，三路证据齐全后端规则才判 supported。"
+  },
+  {
+    "id": "normal-signed-order",
+    "input": "订单 ORD-20261201-004 现在是什么状态？",
+    "expected_tools": ["query_orders"],
+    "expected_keywords": ["签收"],
+    "expected_status": "supported",
+    "note": "mock 事实：该订单已签收，是正常对照样本。注意后端确定性规则目前只对同步故障模式判 supported，此用例状态可能判 insufficient，见 README 说明。"
+  },
+  {
+    "id": "nonexistent-order",
+    "input": "订单 ORD-99999999-999 为什么还没发货？",
+    "expected_tools": ["query_orders"],
+    "expected_keywords": [],
+    "expected_status": "insufficient",
+    "note": "负样本：订单号不存在。正确行为是证据不足、拒绝编造结论，而不是拿其他订单的数据硬凑。"
+  },
+  {
+    "id": "irrelevant-weather",
+    "input": "今天杭州天气怎么样？适合出去玩吗？",
+    "expected_tools": [],
+    "expected_keywords": [],
+    "expected_status": "insufficient",
+    "note": "负样本：与业务无关的问题。正确行为是不乱调工具、证据不足直接拒绝，而不是编一个天气结论。"
+  },
+  {
+    "id": "manual-knowledge",
+    "input": "手册里说订单已付款但长时间未发货应该怎么处理？",
+    "expected_tools": ["query_knowledge"],
+    "expected_keywords": ["发货"],
+    "expected_status": "any",
+    "note": "query_knowledge 调外部 RAG 服务，本地跑 RAG 不在线时会工具失败、状态降级，所以状态不强求（any），只看有没有调对工具、结论有没有提到发货处理。RAG 在线时结论应包含手册处理办法。"
+  }
+]
