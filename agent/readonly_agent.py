@@ -387,6 +387,27 @@ def _make_decide_node(
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
+        # 后端拦截重复调用已不可用的工具：提示词规则 3 已要求
+        # 不要重复，但真实模型在 RAG 超时时仍连调 query_knowledge
+        # 4 次烧光预算（测评 manual-knowledge 用例耗时 66 秒）。
+        # 只拦“服务不可用/等待超时”这类重试也不会变好的失败；
+        # no_result、参数不合法等换个问法可能成功的失败不拦。
+        if decision.get("action") == "call_tool" and _is_unavailable_repeat(
+            decision.get("tool_name", ""),
+            list(state.get("tool_calls", [])),
+        ):
+            return {
+                "step_count": step_count,
+                "decision": _finish_decision(
+                    "同一工具已因服务不可用失败，"
+                    "后端拦截重复调用，安全结束"
+                ),
+                "submitted_conclusion": "",
+                "submitted_evidence_ids": [],
+                "termination_reason": "failed_tool_repeat_blocked",
+                "error": None,
+            }
+
         return {
             "step_count": step_count,
             "decision": decision,
@@ -483,19 +504,28 @@ def _make_review_node(gateway: LLMGateway):
 
         # 结论来自模型，但必须过后端校验：
         # - 模型没给出候选根因 → 不能确认，降级为证据不足
-        # - 模型引用的证据 ID → 由 validate_evidence_review 检查是否真实存在
+        # - 模型引用的证据 ID → 先经 _sanitize_supporting_ids 清洗，
+        #   再由 validate_evidence_review 做结构校验。
+        # 真实测评发现：确定性判定已 supported 时，真实模型常把
+        # evidence_ids 留空、或把失败的 query_knowledge 一起引用，
+        # 旧逻辑整单降级。清洗规则：编造不存在的 ID 仍降级；
+        # 失败/历史参考引用剔除；无有效引用时回退后端确定性证据。
         candidate = ""
+        citation_notes: list[str] = []
         if status == "supported":
+            deterministic_ids = list(supporting_ids)
             submitted = (state.get("submitted_conclusion") or "").strip()
             if submitted:
                 # 模型经 submit_conclusion 提交的结论是权威提议，
                 # 证据引用只认它提交的那一组，不与解释阶段的引用混用：
                 # 结论 A 配引用 B 通过校验，等于没校验。
-                # 引用为空或不存在时，下面的 validate_evidence_review
-                # 会报错并把状态降级为证据不足，规则与改造前一致。
                 candidate = submitted
-                supporting_ids = list(
-                    state.get("submitted_evidence_ids") or []
+                supporting_ids, citation_notes = (
+                    _sanitize_supporting_ids(
+                        list(state.get("submitted_evidence_ids") or []),
+                        evidence,
+                        deterministic_ids,
+                    )
                 )
             else:
                 # 没有提交结论（如预算耗尽被动结束、旧 Mock 决策）：
@@ -508,7 +538,13 @@ def _make_review_node(gateway: LLMGateway):
                     explanation.get("supporting_evidence_ids") or []
                 )
                 if model_supporting:
-                    supporting_ids = list(model_supporting)
+                    supporting_ids, citation_notes = (
+                        _sanitize_supporting_ids(
+                            list(model_supporting),
+                            evidence,
+                            deterministic_ids,
+                        )
+                    )
 
             if not candidate:
                 status = "insufficient"
@@ -554,6 +590,9 @@ def _make_review_node(gateway: LLMGateway):
                 "generate_report" if status == "supported" else "manual_review"
             ),
             "validation_errors": validation_errors,
+            # 引用清洗记录：剔除了什么、是否回退确定性证据，
+            # 测评和排查时能直接看到降级/放行的原因。
+            "citation_notes": citation_notes,
             "llm_reason": explanation.get("reason", ""),
         }
 
@@ -632,6 +671,99 @@ def _route_after_decide(state: ReadonlyState) -> str:
     if decision.get("action") == "call_tool":
         return "execute_tool"
     return "review"
+
+
+def _sanitize_supporting_ids(
+    submitted_ids: list[str],
+    evidence: list[ReadonlyEvidence],
+    deterministic_ids: list[str],
+) -> tuple[list[str], list[str]]:
+    """清洗模型提交的证据引用，返回 (可用引用, 清洗记录)。
+
+    规则（后端规则定结论，引用只是模型提议）：
+    - 引用了不存在的证据 ID（编造）→ 原样返回，交给
+      validate_evidence_review 报错并降级，防幻觉防线不破；
+    - 引用了失败证据或 query_knowledge 历史参考 → 剔除该引用，
+      其余有效引用保留，不连带否掉整单；
+    - 没有任何有效引用（留空或只引用失败证据）→ 回退到后端
+      确定性判定算出的成功证据（不含知识库历史参考）。
+    """
+
+    evidence_by_id = {
+        str(item.get("evidence_id")): item
+        for item in evidence
+        if item.get("evidence_id")
+    }
+
+    notes: list[str] = []
+    valid: list[str] = []
+    seen: set[str] = set()
+    for evidence_id in submitted_ids:
+        if not isinstance(evidence_id, str) or evidence_id in seen:
+            continue
+        seen.add(evidence_id)
+        item = evidence_by_id.get(evidence_id)
+        if item is None:
+            # 编造引用：不清洗，原样交给校验降级。
+            return list(submitted_ids), [
+                f"引用了不存在的证据 {evidence_id}，按编造处理"
+            ]
+        if item.get("tool_name") == "query_knowledge":
+            notes.append(
+                f"剔除历史参考引用 {evidence_id}"
+                "（知识库不是当前事实证据）"
+            )
+            continue
+        if item.get("success") is not True:
+            notes.append(f"剔除失败证据引用 {evidence_id}")
+            continue
+        valid.append(evidence_id)
+
+    if valid:
+        return valid, notes
+
+    fallback = [
+        evidence_id
+        for evidence_id in deterministic_ids
+        if evidence_id in evidence_by_id
+        and evidence_by_id[evidence_id].get("success") is True
+        and evidence_by_id[evidence_id].get("tool_name")
+        != "query_knowledge"
+    ]
+    if fallback:
+        notes.append(
+            "模型未提供有效引用，回退后端确定性证据 "
+            + ", ".join(fallback)
+        )
+        return fallback, notes
+
+    return [], notes
+
+
+def _is_unavailable_repeat(
+    tool_name: str,
+    tool_calls: list[ToolCallRecord],
+) -> bool:
+    """同一工具是否已因服务不可用/超时失败过。
+
+    这类失败重试也不会变好（RAG 服务挂了、等待超时），
+    后端直接拦截重复调用，省预算和时间。
+    no_result、参数不合法等换个问法可能成功的失败不拦。
+    """
+
+    if not tool_name:
+        return False
+    for record in tool_calls:
+        if record.get("tool_name") != tool_name:
+            continue
+        if record.get("success") is True:
+            continue
+        if record.get("status") == "unknown":
+            return True
+        error = str(record.get("error") or "")
+        if error in {"service_unavailable", "wait_timeout"}:
+            return True
+    return False
 
 
 def _deterministic_status(

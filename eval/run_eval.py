@@ -298,6 +298,13 @@ def run_one_case(case: Mapping[str, Any], *, mock: bool) -> dict:
     if hasattr(gateway, "usage_summary"):
         total_tokens = int(gateway.usage_summary().get("total_tokens", 0))
 
+    # 诊断信息：review 校验错误与引用清洗记录。
+    # 真实模式失败时光看汇总分不清挂在哪一步，这两项直接给出降级原因。
+    review = {}
+    execution = agent.get_execution(report.get("task_id", ""))
+    if execution:
+        review = execution.get("review") or {}
+
     return {
         "actual_tools": [
             call.get("tool_name", "") for call in report.get("tool_calls") or []
@@ -306,6 +313,9 @@ def run_one_case(case: Mapping[str, Any], *, mock: bool) -> dict:
         "evidence_status": report.get("evidence_status", ""),
         "total_tokens": total_tokens,
         "latency_seconds": latency,
+        "termination_reason": report.get("termination_reason", ""),
+        "validation_errors": list(review.get("validation_errors") or []),
+        "citation_notes": list(review.get("citation_notes") or []),
     }
 
 
@@ -361,6 +371,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         if score["extra_tools"]:
             print(f"    多调的工具（不扣分）：{score['extra_tools']}")
+        if result.get("termination_reason"):
+            print(f"    终止原因：{result['termination_reason']}")
+        for error in result.get("validation_errors") or []:
+            print(f"    引用校验错误：{error}")
+        for note in result.get("citation_notes") or []:
+            print(f"    引用清洗：{note}")
         for failure in score["failures"]:
             print(f"    失败原因：{failure}")
         print()
