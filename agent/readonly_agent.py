@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import uuid
 from datetime import datetime, timezone
 from threading import Lock
@@ -475,6 +476,7 @@ def _make_review_node(gateway: LLMGateway):
             evidence=evidence,
             tool_calls=tool_calls,
             termination_reason=termination_reason,
+            question=_question_of(state),
         )
 
         explanation = _safe_explanation(gateway, state, status)
@@ -637,6 +639,7 @@ def _deterministic_status(
     evidence: list[ReadonlyEvidence],
     tool_calls: list[ToolCallRecord],
     termination_reason: str,
+    question: str = "",
 ) -> tuple[EvidenceStatus, list[str], list[str]]:
     if not tool_calls:
         return "insufficient", [], []
@@ -676,10 +679,98 @@ def _deterministic_status(
     if sync_status == "failed" and has_error and zero_count > 0:
         return "supported", successful_ids, []
 
+    # 电商确定性事实参与判定（测评发现的缺口）：
+    # 订单待发货超时 / 退款超时 / 物流停滞 / 派送异常 /
+    # 零库存仍有待发货单 / 低库存预警，任一明确异常事实
+    # 与用户问题对齐，即可支持候选结论。
+    # 模型结论仍须在 review 里带本轮 success=True 的证据 ID，
+    # 这里只决定证据状态，不替模型写结论。
+    if _ecommerce_facts_support(facts, question):
+        return "supported", successful_ids, []
+
     if termination_reason == "budget_exhausted":
         return "budget_exhausted", [], []
 
     return "insufficient", successful_ids, []
+
+
+def _ecommerce_facts_support(
+    facts: dict[str, dict[str, Any]],
+    question: str,
+) -> bool:
+    """电商确定性事实是否支持候选结论。
+
+    工具返回的是全量记录，异常事实几乎总存在；判定必须把异常
+    对齐到用户问的那一单，否则问不存在的订单也会被判有证据：
+    - 问题里带订单号 / 运单号 / SKU：异常 ID 必须命中它；
+    - 问题没带具体 ID：异常计数 > 0 且问题关键词相关才算；
+    - 已签收是正常状态，只在问题明确问到该订单时支持
+      “已签收”这类结论，不作异常证据泛化使用。
+    """
+
+    order_facts = facts.get("query_orders", {})
+    logistics_facts = facts.get("query_logistics", {})
+    inventory_facts = facts.get("query_inventory", {})
+
+    mentioned_orders = set(re.findall(r"ORD-[\w-]+", question))
+    mentioned_skus = set(re.findall(r"SKU-[\w-]+", question))
+    mentioned_waybills = set(re.findall(r"\b[A-Z]{2}\d{8,}\b", question))
+
+    def _ids(source: Mapping[str, Any], key: str) -> set[str]:
+        values = source.get(key)
+        if isinstance(values, list):
+            return {str(v) for v in values if v}
+        return set()
+
+    def _count(source: Mapping[str, Any], key: str) -> int:
+        try:
+            return int(source.get(key, 0))
+        except (TypeError, ValueError):
+            return 0
+
+    # 订单异常：待发货超时 / 退款超时
+    stuck_ids = _ids(order_facts, "stuck_order_ids")
+    refund_ids = _ids(order_facts, "refund_timeout_order_ids")
+    if mentioned_orders & (stuck_ids | refund_ids):
+        return True
+    if not mentioned_orders:
+        if stuck_ids and any(
+            kw in question for kw in ("发货", "订单", "没发")
+        ):
+            return True
+        if refund_ids and "退款" in question:
+            return True
+
+    # 已签收：证据支持“该订单已签收”的正常结论
+    if mentioned_orders & _ids(order_facts, "signed_order_ids"):
+        return True
+
+    # 物流异常：停滞 / 派送异常
+    stalled_nos = _ids(logistics_facts, "stalled_waybill_nos")
+    failed_nos = _ids(logistics_facts, "delivery_failed_waybill_nos")
+    if mentioned_waybills & (stalled_nos | failed_nos):
+        return True
+    if not mentioned_waybills:
+        if stalled_nos and any(
+            kw in question
+            for kw in ("物流", "包裹", "运单", "没更新", "停")
+        ):
+            return True
+        if failed_nos and "派送" in question:
+            return True
+
+    # 库存异常：零库存仍有待发货单 / 低库存预警
+    out_skus = _ids(inventory_facts, "out_of_stock_skus")
+    low_skus = _ids(inventory_facts, "low_stock_skus")
+    if mentioned_skus & (out_skus | low_skus):
+        return True
+    if not mentioned_skus and "库存" in question:
+        if _count(inventory_facts, "out_of_stock_with_pending_count") > 0:
+            return True
+        if _count(inventory_facts, "low_stock_count") > 0:
+            return True
+
+    return False
 
 
 def _aggregate_facts(
@@ -844,13 +935,13 @@ def _missing_information(status: EvidenceStatus) -> list[str]:
     if status == "conflicting":
         return ["同步记录与日志/业务数据相互矛盾，需要人工核对真实数据"]
     if status == "insufficient":
-        return ["缺少日志、业务数据、同步记录中的至少一项一致证据"]
+        return ["缺少与问题对应的确定性证据（日志/同步/订单/物流/库存）"]
     return ["当前证据来自本地模拟工具，未验证真实 LCJ 环境"]
 
 
 def _review_reason(status: EvidenceStatus) -> str:
     if status == "supported":
-        return "日志 ERROR、直播时长为 0、最近同步 failed 三项一致。"
+        return "确定性证据与后端规则一致，支持候选结论。"
     if status == "conflicting":
         return "同步记录显示 success，但日志存在 ERROR 且直播时长为 0。"
     if status == "tool_failure":

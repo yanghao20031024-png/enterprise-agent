@@ -502,32 +502,52 @@ def _extract_facts(tool_name: str, result: Mapping[str, Any]) -> dict[str, Any]:
             facts["stuck_order_ids"] = [
                 str(item.get("order_id", "")) for item in stuck
             ]
-            facts["refund_timeout_count"] = sum(
-                1
+            refund_timeout = [
+                item
                 for item in records
                 if isinstance(item, Mapping)
                 and item.get("status") == "退款中"
                 and isinstance(item.get("waiting_days"), int)
                 and item["waiting_days"] >= 7
-            )
+            ]
+            facts["refund_timeout_count"] = len(refund_timeout)
+            # ID 列表供后端判定把异常对齐到用户问的那一单：
+            # 工具返回全量记录，只看计数会把不存在的订单也误判成有证据。
+            facts["refund_timeout_order_ids"] = [
+                str(item.get("order_id", "")) for item in refund_timeout
+            ]
+            facts["signed_order_ids"] = [
+                str(item.get("order_id", ""))
+                for item in records
+                if isinstance(item, Mapping)
+                and item.get("status") == "已签收"
+            ]
 
     elif tool_name == "query_logistics":
         records = result.get("records")
         if isinstance(records, list):
-            facts["stalled_waybill_count"] = sum(
-                1
+            stalled = [
+                item
                 for item in records
                 if isinstance(item, Mapping)
                 and item.get("status") == "运输中"
                 and isinstance(item.get("days_without_update"), int)
                 and item["days_without_update"] >= 3
-            )
-            facts["delivery_failed_count"] = sum(
-                1
+            ]
+            facts["stalled_waybill_count"] = len(stalled)
+            facts["stalled_waybill_nos"] = [
+                str(item.get("waybill_no", "")) for item in stalled
+            ]
+            delivery_failed = [
+                item
                 for item in records
                 if isinstance(item, Mapping)
                 and item.get("status") == "派送异常"
-            )
+            ]
+            facts["delivery_failed_count"] = len(delivery_failed)
+            facts["delivery_failed_waybill_nos"] = [
+                str(item.get("waybill_no", "")) for item in delivery_failed
+            ]
 
     elif tool_name == "query_inventory":
         records = result.get("records")
@@ -543,6 +563,19 @@ def _extract_facts(tool_name: str, result: Mapping[str, Any]) -> dict[str, Any]:
             facts["out_of_stock_with_pending_count"] = len(out)
             facts["out_of_stock_skus"] = [
                 str(item.get("sku", "")) for item in out
+            ]
+            # 低库存预警线与 tools/inventory_tool.py 的
+            # LOW_STOCK_THRESHOLD=5 保持一致：0 < 库存 < 5。
+            low = [
+                item
+                for item in records
+                if isinstance(item, Mapping)
+                and isinstance(item.get("stock_quantity"), int)
+                and 0 < item["stock_quantity"] < 5
+            ]
+            facts["low_stock_count"] = len(low)
+            facts["low_stock_skus"] = [
+                str(item.get("sku", "")) for item in low
             ]
 
     return facts
