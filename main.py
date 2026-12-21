@@ -1,4 +1,7 @@
+import hmac
+import json
 import logging
+import os
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -11,7 +14,7 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict
 from starlette.concurrency import run_in_threadpool
@@ -20,6 +23,7 @@ from agent import chat
 from agent.llm_chat import make_llm_chat_node
 from agent.llm_gateway import DeepSeekGateway
 from agent.readonly_agent import ReadonlyAgent
+import feishu_bot
 from core import diagnosis_store
 from llm_service import analyze_with_llm
 
@@ -288,6 +292,17 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
 
 
+def _run_chat(thread_id: str, message: str) -> list:
+    """跑一轮带记忆的聊天，返回完整消息列表。/chat 与飞书入口共用。"""
+    return chat(thread_id, message, node=make_llm_chat_node())
+
+
+def _run_chat_reply(thread_id: str, message: str) -> str:
+    """跑一轮聊天，只取回复文本（飞书入口用）。"""
+    messages = _run_chat(thread_id, message)
+    return messages[-1]["content"] if messages else ""
+
+
 @app.post("/chat")
 async def chat_endpoint(request: ChatRequest):
     """带持久化记忆的多轮对话。
@@ -295,17 +310,78 @@ async def chat_endpoint(request: ChatRequest):
     同一个 thread_id 延续同一段对话；
     进程重启后历史仍在（保存在 sessions/ 目录）。
     """
-    messages = chat(
-        request.thread_id,
-        request.message,
-        node=make_llm_chat_node(),
-    )
+    messages = _run_chat(request.thread_id, request.message)
 
     return {
         "thread_id": request.thread_id,
         "message_count": len(messages),
         "reply": messages[-1]["content"] if messages else "",
     }
+
+
+@app.post("/feishu/event")
+async def feishu_event(request: Request, background_tasks: BackgroundTasks):
+    """飞书机器人事件回调。
+
+    第一版支持明文事件 + Verification Token 校验；事件加密未支持，
+    请在飞书开放平台关闭事件加密。回调先快速返回 200，
+    聊天处理与回复发送放后台，避免飞书超时重试。
+    """
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="请求体不是合法 JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体格式不正确")
+
+    if payload.get("encrypt"):
+        raise HTTPException(
+            status_code=400,
+            detail="当前版本不支持飞书事件加密，请在飞书开放平台关闭事件加密后重试",
+        )
+
+    expected_token = os.getenv("FEISHU_VERIFICATION_TOKEN", "").strip()
+    if not expected_token:
+        raise HTTPException(
+            status_code=503,
+            detail="飞书接入未配置：请在部署环境变量中填写 FEISHU_VERIFICATION_TOKEN",
+        )
+
+    header = payload.get("header") if isinstance(payload.get("header"), dict) else {}
+    provided_token = str(payload.get("token") or header.get("token") or "")
+    if not hmac.compare_digest(provided_token, expected_token):
+        raise HTTPException(status_code=401, detail="飞书 Verification Token 不匹配")
+
+    if not feishu_bot.verify_signature(
+        request.headers.get("x-lark-request-timestamp", ""),
+        request.headers.get("x-lark-request-nonce", ""),
+        raw_body,
+        request.headers.get("x-lark-signature", ""),
+    ):
+        raise HTTPException(status_code=401, detail="飞书事件签名校验失败")
+
+    # 地址验证：原样返回 challenge，飞书才允许保存回调地址
+    if payload.get("type") == "url_verification":
+        return {"challenge": payload.get("challenge", "")}
+
+    event_type = str(header.get("event_type") or payload.get("type") or "")
+    if event_type != "im.message.receive_v1":
+        return {"code": 0, "msg": "ignored"}
+
+    event = payload.get("event") if isinstance(payload.get("event"), dict) else {}
+    message = event.get("message") if isinstance(event.get("message"), dict) else {}
+    message_id = str(message.get("message_id") or "")
+    if not feishu_bot.mark_message_seen(message_id):
+        return {"code": 0, "msg": "duplicate"}
+
+    background_tasks.add_task(
+        feishu_bot.process_message_event,
+        event,
+        chat_reply=lambda thread_id, text: _run_chat_reply(thread_id, text),
+        send=lambda chat_id, text: feishu_bot.send_text_message(chat_id, text),
+    )
+    return {"code": 0, "msg": "ok"}
 
 
 class DiagnoseRequest(BaseModel):
