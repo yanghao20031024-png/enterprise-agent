@@ -1,6 +1,6 @@
 # 企业业务故障诊断 Agent（LangGraph）
 
-一个面向企业业务系统故障排查的**只读**诊断 Agent：用 ReAct 循环决定下一步查什么，用后端确定性规则决定最终能得出什么结论。真实模型已接通（DeepSeek），诊断服务已上线。
+一个面向企业业务系统故障排查的**只读**诊断 Agent：用 ReAct 循环决定下一步查什么，用后端确定性规则决定最终能得出什么结论。真实模型已接通（DeepSeek），已接入飞书企业群使用，本地可完整演示。
 
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-1.2-1C3C3C)
@@ -39,7 +39,7 @@ START → decide ─┬─ call_tool → execute_tool ─┐
 | 闸门 | 默认值 | 触发后 |
 |---|---|---|
 | 最大决策步数 | 8 | `termination_reason = step_limit` |
-| 工具调用预算 | 3 次 | `termination_reason = budget_exhausted` |
+| 工具调用预算 | 4 次 | `termination_reason = budget_exhausted` |
 
 避免模型在两个工具之间反复横跳、把成本烧穿。
 
@@ -183,7 +183,7 @@ uvicorn main:app --reload
 
 ## 部署
 
-已部署到 Railway（分支 `wire/rag-railway`）：`GET /health`、`/ui` 聊天+诊断前端、RAG 地址指向线上服务、工具预算 4 次、工具超时 30 秒。两个服务均未加鉴权，域名不公开分享。
+支持云端、本地与内网部署：FastAPI 服务提供 `GET /health`、`/ui` 聊天+诊断前端，工具预算 4 次、工具超时 30 秒。已接入飞书企业群，群内 @ 机器人即可触发诊断；本地运行配合内网穿透也可完成联调。生产部署需加鉴权后再对外开放。
 
 ---
 
@@ -225,6 +225,10 @@ docs/       设计与决策文档
 | `feat/diagnosis-memory` | 相似历史诊断召回，供报告参考 |
 | `feat/context-slim` | `decide` 只收工具摘要，省 token |
 | `feat/audit-evidence` | 审计表存证据内容，`GET /diagnose/{task_id}` 可返回 |
+| `feat/function-calling` | Function Calling 工具调用协议迁移，真实 DeepSeek 验证 |
+| `feat/ecommerce-tools` | 电商订单/物流/库存只读工具 |
+| `feat/agent-eval` | Agent 评测集，含负样本，工具选择与拒答量化 |
+| `feat/feishu-bot` | 飞书事件回调、验签、去重、群聊 @ 触发 |
 
 ---
 
